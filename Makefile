@@ -4,7 +4,7 @@ ifeq ($(BOARD),coco_proto_260402)
   # FujiDOS 1.0 release, RichStephens/fujidos-coco
   ROM_IMAGE = fujidos.rom
 else ifeq ($(BOARD),isa_proto_260402)
-  # The option ROM: FujiNetWIFI/fujinet-msdos option-rom/ at 56cfe34
+  # The option ROM: FujiNetWIFI/fujinet-msdos option-rom/
   ROM_IMAGE = fujiisa.rom
 else ifeq ($(BOARD),picorom_coco)
   ROM_IMAGE = hdbdw3bc3.rom
