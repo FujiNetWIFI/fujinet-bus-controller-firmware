@@ -19,7 +19,7 @@ public:
   void run();
 
   // core0, every pass of its loop.
-  void setLink(bool connected) { _link = connected; }
+  void service(bool connected);
   bool takeDropRequest();
 
   static void resetDrive(uint gpio, uint32_t events);
@@ -37,6 +37,8 @@ public:
 private:
   void readJumpers();
   bool clockStopped();
+  bool clockRunning();
+  void usePC();
   void patchROM();
   void setupPIO();
   uint8_t status() const;
@@ -46,7 +48,7 @@ private:
   uint32_t _romSize = 0;
   uint32_t _romBase = 0;
   uint16_t _ioBase = 0;
-  bool _pcjr = false;
+  volatile bool _pcjr = false;
   bool _fd4 = false;
 
   pio_sm_t _cycle {};

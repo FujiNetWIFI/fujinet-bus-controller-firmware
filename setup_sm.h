@@ -28,6 +28,7 @@ typedef struct {
   int sideset_base;    // -1 = skip
   int sideset_count;
   bool sideset_opt;
+  bool sideset_pindirs; // side-set drives pin directions, not values
 
   int jmp_pin;         // -1 = skip
 } sm_setup_t;

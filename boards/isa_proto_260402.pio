@@ -101,6 +101,7 @@ write_wait:
         irq IRQ_SEL
         jmp done
 read:
+        push noblock                    ; a token: this cycle waits for an answer
         irq IRQ_SEL
         pull block                      ; core1: ANSWER_DRIVE | byte, or 0
         out pins, DATA_WIDTH
@@ -140,6 +141,7 @@ static inline void isa_cycle_init_setup(sm_setup_t *setup, uint select_pin)
   setup->sideset_base       = select_pin;
   setup->sideset_count      = 1;
   setup->sideset_opt        = true;
+  setup->sideset_pindirs    = true;
   setup->jmp_pin            = -1;
 }
 %}
