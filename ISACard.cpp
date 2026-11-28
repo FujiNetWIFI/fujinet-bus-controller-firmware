@@ -1,4 +1,5 @@
 #include "ISACard.h"
+#include "ISAROM.h"
 #include "isa_proto_260402.pio.h"
 
 #include <pico/stdlib.h>
@@ -6,21 +7,11 @@
 #include <hardware/sync.h>
 #include <hardware/structs/sio.h>
 
-// The option ROM's patch table (see fujinet-msdos option-rom/README.md).
-static constexpr size_t PATCH_MAGIC = 0x10;
-static constexpr size_t PATCH_IO_BASE = 0x15;
-static constexpr size_t PATCH_FLAGS = 0x17;
-static constexpr size_t PATCH_VERSION = 0x18;
-static constexpr uint8_t PATCH_FLAG_PCJR = 0x01;
-static constexpr uint8_t PATCH_FLAG_FD4 = 0x02;
 static constexpr uint8_t CARD_VERSION = 1;
 
 // Jumper choices, none fitted first.
 static constexpr uint16_t IO_BASES[] = { 0x2C0, 0x2A0, 0x280, 0x300 };
 static constexpr uint32_t ROM_BASES[] = { 0xCC000, 0xC8000, 0xD0000, 0xD8000 };
-
-// From D0000h up a PCjr wants the cartridge CRC instead of the checksum.
-static constexpr uint32_t PCJR_CRC_BASE = 0xD0000;
 
 static constexpr uint16_t IO_DECODE = 0x3FF;        // A0-A9, as PC cards decode
 
@@ -93,46 +84,42 @@ bool ISACard::clockStopped()
   return true;
 }
 
-// The CRC a PCjr checks a cartridge with: x^16 + x^12 + x^5 + 1 from FFFFh,
-// over the whole module including the CRC, which must come out zero.
-static uint16_t pcjrCRC(const uint8_t *data, size_t length)
+// A few samples catch a running 4.77 MHz clock.
+bool ISACard::clockRunning()
 {
-  uint16_t crc = 0xFFFF;
+  bool level = gpio_get(CLK_PIN);
 
-  for (size_t idx = 0; idx < length; idx++) {
-    crc ^= (uint16_t) data[idx] << 8;
-    for (int bit = 0; bit < 8; bit++)
-      crc = crc & 0x8000 ? (crc << 1) ^ 0x1021 : crc << 1;
-  }
-  return crc;
+  for (int sample = 0; sample < 64; sample++)
+    if (gpio_get(CLK_PIN) != level)
+      return true;
+  return false;
+}
+
+void ISACard::service(bool connected)
+{
+  _link = connected;
+  // A card on USB power can start before the PC: its clock looked stopped.
+  if (_pcjr && clockRunning())
+    usePC();
+}
+
+// From PCjr mode to PC mode, before the BIOS scans for the ROM: stop
+// driving the AEN pin, move the select side-set to the spare pin.
+void ISACard::usePC()
+{
+  _pcjr = false;
+  pio_sm_set_pindirs_with_mask64(_cycle.pio, _cycle.sm, 0, 1ull << AEN_PIN);
+  pio_gpio_init(_cycle.pio, SPARE_PIN);
+  pio_sm_set_pins_with_mask64(_cycle.pio, _cycle.sm, 0, 1ull << SPARE_PIN);
+  pio_sm_set_pindirs_with_mask64(_cycle.pio, _cycle.sm, 0, 1ull << SPARE_PIN);
+  pio_sm_set_sideset_pins(_cycle.pio, _cycle.sm, SPARE_PIN);
+  patchROM();
+  return;
 }
 
 void ISACard::patchROM()
 {
-  static constexpr char MAGIC[] = "FNISA";
-
-  if (_romSize < 0x200)
-    return;
-  for (size_t idx = 0; idx < sizeof(MAGIC) - 1; idx++)
-    if (_rom[PATCH_MAGIC + idx] != (uint8_t) MAGIC[idx])
-      return;
-
-  _rom[PATCH_IO_BASE] = _ioBase & 0xFF;
-  _rom[PATCH_IO_BASE + 1] = _ioBase >> 8;
-  _rom[PATCH_FLAGS] = (_pcjr ? PATCH_FLAG_PCJR : 0) | (_fd4 ? PATCH_FLAG_FD4 : 0);
-  _rom[PATCH_VERSION] = CARD_VERSION;
-
-  if (_pcjr && _romBase >= PCJR_CRC_BASE) {
-    uint16_t crc = pcjrCRC(_rom, _romSize - 2);
-    _rom[_romSize - 2] = crc >> 8;
-    _rom[_romSize - 1] = crc & 0xFF;
-  }
-  else {
-    uint8_t sum = 0;
-    for (size_t idx = 0; idx < _romSize - 1; idx++)
-      sum += _rom[idx];
-    _rom[_romSize - 1] = -sum;
-  }
+  ISAROM::patch(_rom, _romSize, _ioBase, _romBase, _pcjr, _fd4, CARD_VERSION);
   return;
 }
 
@@ -207,11 +194,13 @@ void __attribute__((section(".time_critical.isacard_run"))) ISACard::run()
   io_ro_32 *fstat = &_sample.pio->fstat;
   const uint32_t empty = 1u << (PIO_FSTAT_RXEMPTY_LSB + _sample.sm);
   io_wo_32 *txf = &_cycle.pio->txf[_cycle.sm];
+  io_ro_32 *tokens = &_cycle.pio->rxf[_cycle.sm];
+  io_ro_32 *cycleStat = &_cycle.pio->fstat;
+  const uint32_t noToken = 1u << (PIO_FSTAT_RXEMPTY_LSB + _cycle.sm);
   const uint8_t *rom = _rom;
   const uint32_t romBase = _romBase;
   const uint32_t romSize = _romSize;
   const uint16_t ioBase = _ioBase;
-  const bool pcjr = _pcjr;
   BusSignals bus;
 
   while (true) {
@@ -219,21 +208,28 @@ void __attribute__((section(".time_critical.isacard_run"))) ISACard::run()
       ;
     bus.combined = *rxf;
     // AEN high is a DMA cycle, for some other card.
-    bool dma = !pcjr && (sio_hw->gpio_hi_in & (1u << (AEN_PIN - 32)));
+    bool dma = !_pcjr && (sio_hw->gpio_hi_in & (1u << (AEN_PIN - 32)));
 
-    if (!bus.memr) {
-      uint32_t offset = bus.addr - romBase;
-      *txf = (!dma && offset < romSize) ? ANSWER_DRIVE | rom[offset] : 0;
-    }
-    else if (!bus.ior) {
-      uint16_t port = (bus.addr & IO_DECODE) - ioBase;
-      if (dma || port > 1)
-        *txf = 0;
-      else if (port == 0)
-        *txf = ANSWER_DRIVE
-          | (sio_hw->fifo_st & SIO_FIFO_ST_VLD_BITS ? sio_hw->fifo_rd & 0xFF : 0);
-      else
-        *txf = ANSWER_DRIVE | status();
+    // The cycle machine took the read path and waits: answer it exactly
+    // once, whatever the sample shows.
+    if (!(*cycleStat & noToken)) {
+      uint32_t answer = 0;
+
+      (void) *tokens;
+      if (!dma && !bus.memr) {
+        uint32_t offset = bus.addr - romBase;
+        if (offset < romSize)
+          answer = ANSWER_DRIVE | rom[offset];
+      }
+      else if (!dma && !bus.ior) {
+        uint16_t port = (bus.addr & IO_DECODE) - ioBase;
+        if (port == 0)
+          answer = ANSWER_DRIVE
+            | (sio_hw->fifo_st & SIO_FIFO_ST_VLD_BITS ? sio_hw->fifo_rd & 0xFF : 0);
+        else if (port == 1)
+          answer = ANSWER_DRIVE | status();
+      }
+      *txf = answer;
     }
     else if (!bus.iow && !dma) {
       uint16_t port = (bus.addr & IO_DECODE) - ioBase;

@@ -764,7 +764,7 @@ int main()
     check_tx();
 
 #ifdef ISA_BOARD
-    isa_card.setLink(tud_cdc_connected());
+    isa_card.service(tud_cdc_connected());
     if (isa_card.takeDropRequest())
       ring_rx.consume(ring_rx.available());
 #endif // ISA_BOARD

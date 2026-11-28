@@ -100,7 +100,8 @@ int setup_state_machine(pio_sm_t *pio_sm, const sm_setup_t *cfg)
 
   if (cfg->sideset_base >= 0) {
     sm_config_set_sideset_pins(&conf, cfg->sideset_base);
-    sm_config_set_sideset(&conf, cfg->sideset_count + 1, cfg->sideset_opt, false);
+    sm_config_set_sideset(&conf, cfg->sideset_count + 1, cfg->sideset_opt,
+                          cfg->sideset_pindirs);
   }
 
   if (cfg->jmp_pin >= 0)
