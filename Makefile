@@ -3,6 +3,9 @@ BOARD ?= picorom_msx
 ifeq ($(BOARD),coco_proto_260402)
   # FujiDOS 1.0 release, RichStephens/fujidos-coco
   ROM_IMAGE = fujidos.rom
+else ifeq ($(BOARD),isa_proto_260402)
+  # The option ROM: FujiNetWIFI/fujinet-msdos option-rom/ at 56cfe34
+  ROM_IMAGE = fujiisa.rom
 else ifeq ($(BOARD),picorom_coco)
   ROM_IMAGE = hdbdw3bc3.rom
 else
@@ -22,6 +25,7 @@ UF2_BINARY = $(BUILD_DIR)/fujiversal_$(BOARD).uf2
 SRC = main.cpp board_defs.h setup_sm.cpp setup_sm.h FujiBusPacket.cpp	\
       FujiBusPacket.h UserROM.h UserROM.cpp RingBuffer.h Mapper.h Subslot.h CoCoDisk.h	\
       WD1773.h WD1773.cpp SectorLink.h fujiDeviceID.h fujiCommandID.h	\
+      ISACard.h ISACard.cpp							\
       diag_uart.cpp diag_uart.h $(ROM_H)
 
 $(BUILD_DIR)/$(FIRMWARE): $(SRC) $(BUILD_MAKE)
@@ -33,7 +37,7 @@ $(BUILD_MAKE): CMakeLists.txt boards/$(BOARD).pio
 upload: $(BUILD_DIR)/$(FIRMWARE)
 	defoogi sudo picotool load -v -x $(UF2_BINARY) -f
 
-picorom_msx picorom_coco msxrp2350 msx_proto_260402 coco_proto_260402:
+picorom_msx picorom_coco msxrp2350 msx_proto_260402 coco_proto_260402 isa_proto_260402:
 	$(MAKE) BOARD=$@
 
 all: $(BOARD)
