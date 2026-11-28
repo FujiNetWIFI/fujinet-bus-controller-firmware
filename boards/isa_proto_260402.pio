@@ -1,0 +1,145 @@
+.pio_version 1
+
+;; The Universal-proto-v1 on an 8-bit ISA slot, or on a PCjr side bus
+;; through the PCjr adapter. Every bus cycle reaches core1: a read cycle
+;; waits for core1's answer (drive a byte, or stay off the bus), so an
+;; answer can never land in the next cycle.
+
+.define public DATA_WIDTH       8
+.define public ADDR_WIDTH       20
+.define public PIN_COUNT        32
+
+.define public A0_PIN           0       ; A0..A19 are consecutive
+.define public D0_PIN           20      ; D0..D7 are consecutive
+.define public MEMR_PIN         28      ; /MEMR (SMEMR on the slot)
+.define public MEMW_PIN         29      ; /MEMW
+.define public IOR_PIN          30      ; /IOR
+.define public IOW_PIN          31      ; /IOW
+.define public AEN_PIN          32      ; AEN on a PC; /CARD SLCTD on a PCjr
+.define public CLK_PIN          33      ; CLK; held low by the PCjr adapter
+.define public RESET_PIN        35      ; RESET DRV, active high
+.define public SPARE_PIN        37      ; J3: the select side-set when not on a PCjr
+.define public LED_PIN          39      ; LED on the Core2350B itself
+
+;; J3 jumpers to ground, read at reset: none fitted = 2C0h and CC00h
+.define public JUMPER_IO0       41
+.define public JUMPER_IO1       42
+.define public JUMPER_ROM0      43
+.define public JUMPER_ROM1      44
+.define public JUMPER_FD4       45
+
+;; Not used on this board (the ROM window is jumpered, and there is no
+;; user ROM); the mapper still builds against them.
+.define public BUS_ROM_BASE     0x0000
+.define public BUS_ROM_TOP      0x2000
+
+.define public IRQ_SEL          0
+.define public ANSWER_DRIVE     0x100   ; read answer: put the low byte on the bus
+
+.program isa_sample
+% c-sdk {
+typedef union {
+  struct {
+    uint32_t addr:ADDR_WIDTH;
+    uint32_t data:DATA_WIDTH;
+    uint32_t memr:1;    // these four read 0 while asserted
+    uint32_t memw:1;
+    uint32_t ior:1;
+    uint32_t iow:1;
+  } __attribute__((packed));
+  uint32_t combined;
+} __attribute__((packed)) BusSignals;
+%}
+
+;; On the cycle machine's signal, every pin in one sample.
+.wrap_target
+        wait 1 irq next IRQ_SEL
+        in pins, PIN_COUNT
+.wrap
+
+% c-sdk {
+static const pin_range_t isa_sample_pins[] = {
+  { A0_PIN, ADDR_WIDTH, GPIO_IN },
+  { D0_PIN, DATA_WIDTH, GPIO_IN },
+  { MEMR_PIN, 4, GPIO_IN        },
+  {},
+};
+
+static inline void isa_sample_init_setup(sm_setup_t *setup)
+{
+  setup->program            = &isa_sample_program;
+  setup->get_default_config = isa_sample_program_get_default_config;
+  setup->pins               = isa_sample_pins;
+  setup->in_instr_base      = A0_PIN;
+  setup->out_instr_base     = -1;
+  setup->push_threshold     = 32;
+  setup->sideset_base       = -1;
+  setup->jmp_pin            = -1;
+}
+%}
+
+;; Waits for a strobe, has the cycle sampled (writes once their data has
+;; settled), and for reads drives core1's answer until the strobe ends.
+;; The side-set is /CARD SLCTD on a PCjr: asserted while driving.
+.program isa_cycle
+.side_set 1 opt pindirs
+idle:
+        mov osr, ~pins                  ; bit 0 /MEMR, 1 /MEMW, 2 /IOR, 3 /IOW
+        out y, 1
+        jmp y-- read
+        out y, 1
+        jmp y-- write
+        out y, 1
+        jmp y-- read
+        out y, 1
+        jmp y-- write
+        jmp idle
+write:
+        set x, 6                        ; about 190 ns: write data has settled
+write_wait:
+        jmp x-- write_wait [7]
+        irq IRQ_SEL
+        jmp done
+read:
+        irq IRQ_SEL
+        pull block                      ; core1: ANSWER_DRIVE | byte, or 0
+        out pins, DATA_WIDTH
+        out y, 1
+        jmp !y done
+        mov osr, ~null
+        out pindirs, DATA_WIDTH side 1
+hold:
+        mov osr, ~pins
+        out x, 4
+        jmp x-- hold                    ; until no strobe is asserted
+        mov osr, null
+        out pindirs, DATA_WIDTH side 0
+        jmp idle
+done:
+        mov osr, ~pins
+        out x, 4
+        jmp x-- done
+        jmp idle
+
+% c-sdk {
+static const pin_range_t isa_cycle_pins[] = {
+  { D0_PIN, DATA_WIDTH, GPIO_IN },
+  { MEMR_PIN, 4, GPIO_IN        },
+  {},
+};
+
+// select_pin: AEN_PIN on a PCjr (/CARD SLCTD), SPARE_PIN otherwise.
+static inline void isa_cycle_init_setup(sm_setup_t *setup, uint select_pin)
+{
+  setup->program            = &isa_cycle_program;
+  setup->get_default_config = isa_cycle_program_get_default_config;
+  setup->pins               = isa_cycle_pins;
+  setup->in_instr_base      = MEMR_PIN;
+  setup->out_instr_base     = D0_PIN;
+  setup->out_count          = DATA_WIDTH;
+  setup->sideset_base       = select_pin;
+  setup->sideset_count      = 1;
+  setup->sideset_opt        = true;
+  setup->jmp_pin            = -1;
+}
+%}

@@ -8,6 +8,10 @@
 #include "FujiBusPacket.h"
 #include "fujiDeviceID.h"
 #include "fujiCommandID.h"
+#ifdef BOARD_isa_proto_260402
+#define ISA_BOARD
+#include "IsaCard.h"
+#endif // BOARD_isa_proto_260402
 #include <cstddef>
 #include <cstdint>
 
@@ -215,6 +219,7 @@ void __isr pio_irq_handler()
 }
 #endif
 
+#ifndef ISA_BOARD
 void setup_pio_irq_logic()
 {
   pio_sm_config conf;
@@ -490,6 +495,15 @@ void __time_critical_func(romulan)(void)
   return;
 }
 
+#else // ISA_BOARD
+IsaCard isa_card;
+
+static void isa_core1(void)
+{
+  isa_card.run();
+}
+#endif // ISA_BOARD
+
 void tx_drain(void)
 {
   if (ring_tx.isEmpty())
@@ -664,8 +678,9 @@ int main()
   uint32_t last_dw_seen = 0;
 
 
-#ifdef BOARD_coco_proto_260402
-  // Needed to serve the cart bus at 2MHz. Voltage must come up first and
+#if defined(BOARD_coco_proto_260402) || defined(ISA_BOARD)
+  // Needed to answer the bus in time (a 2MHz CoCo cart, ISA with no wait
+  // states). Voltage must come up first and
   // settle; the clock alone leaves the chip unstable. Non-panicking form so a
   // failed request cannot hang before USB is up.
   vreg_set_voltage(VREG_VOLTAGE_1_20);
@@ -681,7 +696,12 @@ int main()
   gpio_set_dir(LED_PIN, GPIO_OUT);
 #endif // LED_PIN
 
+#ifdef ISA_BOARD
+  isa_card.init(DEFAULT_ROM, sizeof(DEFAULT_ROM));
+  multicore_launch_core1(isa_core1);
+#else
   multicore_launch_core1(romulan);
+#endif // ISA_BOARD
 
 #ifdef USE_STDIO
   stdio_init_all();
@@ -742,6 +762,12 @@ int main()
       link_send(link_out, disk.link.poll(now, link_out));
 
     check_tx();
+
+#ifdef ISA_BOARD
+    isa_card.setLink(tud_cdc_connected());
+    if (isa_card.takeDropRequest())
+      ring_rx.consume(ring_rx.available());
+#endif // ISA_BOARD
 
     if (command_buf.size()) {
       // Did we timeout waiting for final SLIP_END?
