@@ -10,7 +10,7 @@
 #include "fujiCommandID.h"
 #ifdef BOARD_isa_proto_260402
 #define ISA_BOARD
-#include "IsaCard.h"
+#include "ISACard.h"
 #endif // BOARD_isa_proto_260402
 #include <cstddef>
 #include <cstdint>
@@ -496,7 +496,7 @@ void __time_critical_func(romulan)(void)
 }
 
 #else // ISA_BOARD
-IsaCard isa_card;
+ISACard isa_card;
 
 static void isa_core1(void)
 {

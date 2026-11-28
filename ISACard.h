@@ -10,7 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 
-class IsaCard {
+class ISACard {
 public:
   // core0, before core1 starts: jumpers, PC or PCjr, the ROM patched.
   void init(uint8_t *rom, size_t romSize);
@@ -37,8 +37,8 @@ public:
 private:
   void readJumpers();
   bool clockStopped();
-  void patchRom();
-  void setupPio();
+  void patchROM();
+  void setupPIO();
   uint8_t status() const;
   void control(uint8_t command);
 

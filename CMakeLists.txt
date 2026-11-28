@@ -37,7 +37,7 @@ if(BOARD STREQUAL "coco_proto_260402")
 endif()
 
 if(BOARD STREQUAL "isa_proto_260402")
-    target_sources(${PROJECT_NAME} PRIVATE IsaCard.cpp)
+    target_sources(${PROJECT_NAME} PRIVATE ISACard.cpp)
 endif()
 
 # Include board-specific configuration
