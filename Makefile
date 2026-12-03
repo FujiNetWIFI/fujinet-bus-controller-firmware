@@ -1,7 +1,7 @@
 BOARD ?= picorom_msx
 
 ifeq ($(BOARD),coco_proto_260402)
-  # FujiDOS 1.0 release, RichStephens/fujidos-coco
+  # FujiDOS 1.1 release, RichStephens/fujidos-coco
   ROM_IMAGE = fujidos.rom
 else ifeq ($(BOARD),isa_proto_260402)
   # The option ROM: FujiNetWIFI/fujinet-msdos option-rom/
