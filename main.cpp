@@ -60,6 +60,16 @@
   (!Mapper::isWrite(b) && 0x8000 <= (b).addr && (b).addr < BUS_ROM_TOP)
 #endif
 
+#ifdef IO_FLAG_NOTIFY
+#define IO_CMD_NOTIFY_CLEAR 0x10
+#define IO_CMD_NOTIFY_SET   0x11
+// Latched when the host raises RTS. SET lets the CoCo probe for the flag.
+volatile uint8_t notify_flag = 0;
+#define NOTIFY_STATUS notify_flag
+#else
+#define NOTIFY_STATUS 0
+#endif
+
 #define USE_IRQ 0
 
 #define PSM_WAITSEL 0
@@ -136,7 +146,8 @@ static bool __noinline __time_critical_func(serial_read)(uint32_t event, io_wo_3
     *txf = sio_hw->fifo_rd;
   else if (event == (BUS_READ | (IO_BASE + IO_STATUS)))
     *txf = (sio_hw->fifo_st & SIO_FIFO_ST_VLD_BITS ? IO_FLAG_AVAIL : 0x00)
-      | (user_rom.isClosed() ? IO_FLAG_USERROM_READY : 0x00);
+      | (user_rom.isClosed() ? IO_FLAG_USERROM_READY : 0x00)
+      | NOTIFY_STATUS;
   else
     return false;
   return true;
@@ -369,6 +380,7 @@ void __time_critical_func(romulan)(void)
         pio_put_fifo(PSM_READ,
                      (sio_hw->fifo_st & SIO_FIFO_ST_VLD_BITS ? IO_FLAG_AVAIL : 0x00)
                      | (user_rom.isClosed() ? IO_FLAG_USERROM_READY : 0x00)
+                     | NOTIFY_STATUS
                      );
         break;
       case IO_PUTC: // Write byte
@@ -410,6 +422,12 @@ void __time_critical_func(romulan)(void)
           user_rom.selectSegment(bus.data);
           rom_ptr = user_rom.activeBase;
         }
+#ifdef IO_FLAG_NOTIFY
+        else if (bus.data == IO_CMD_NOTIFY_CLEAR)
+          notify_flag = 0;
+        else if (bus.data == IO_CMD_NOTIFY_SET)
+          notify_flag = IO_FLAG_NOTIFY;
+#endif
         break;
       }
     }
@@ -664,6 +682,19 @@ bool process_command(ByteBuffer &buffer)
 
   return true;
 }
+
+#if defined(IO_FLAG_NOTIFY) && !defined(USE_STDIO)
+void tud_cdc_line_state_cb(uint8_t /*itf*/, bool /*dtr*/, bool rts)
+{
+  static bool was_rts = false;
+
+
+  if (rts && !was_rts)
+    notify_flag = IO_FLAG_NOTIFY;
+  was_rts = rts;
+  return;
+}
+#endif
 
 int main()
 {
