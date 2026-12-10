@@ -884,6 +884,7 @@ int main()
 
     if (serial_ready && !ring_tx.isEmpty() && !disk.link.active()) {
       last_dw_seen = now;
+      disk.link.forget();
       tx_drain();
     }
   }

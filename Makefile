@@ -24,7 +24,7 @@ UF2_BINARY = $(BUILD_DIR)/fujiversal_$(BOARD).uf2
 
 SRC = main.cpp board_defs.h setup_sm.cpp setup_sm.h FujiBusPacket.cpp	\
       FujiBusPacket.h UserROM.h UserROM.cpp RingBuffer.h Mapper.h Subslot.h CoCoDisk.h	\
-      WD1773.h WD1773.cpp SectorLink.h CoCoSDC.h fujiDeviceID.h fujiCommandID.h	\
+      WD1773.h WD1773.cpp SectorLink.h SectorCache.h CoCoSDC.h fujiDeviceID.h fujiCommandID.h	\
       ISACard.h ISACard.cpp ISAROM.h							\
       diag_uart.cpp diag_uart.h $(ROM_H)
 

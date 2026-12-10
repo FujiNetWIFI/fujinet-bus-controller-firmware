@@ -185,8 +185,6 @@ private:
   CoCoSDC _sdc { _port };
 
 public:
-  // Other core: the host link that fetches sectors.
-  SectorLink link { _port };
   SDCProbe probe;
 
 private:
@@ -203,6 +201,12 @@ private:
   io_ro_32 *_readAddress = nullptr;
   unsigned _readHold = 0;
 
+public:
+  // Other core: the host link that fetches sectors. Last, as its cache is
+  // large and the bus loop reaches the members above by short offsets.
+  SectorLink link { _port };
+
+private:
   void sdcAfterRead(uint8_t reg);
   bool sdcSecondRead(uint16_t addr, uint8_t value);
 
@@ -447,6 +451,7 @@ public:
   struct NoLink {
     static constexpr unsigned MAX_SEND = 1;
     inline bool active() const { return false; }
+    inline void forget() {}
     inline unsigned poll(uint32_t, uint8_t *) { return 0; }
     inline unsigned receive(uint8_t, uint8_t *) { return 0; }
   } link;
