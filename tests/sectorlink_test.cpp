@@ -232,6 +232,35 @@ static void testWrite()
   CHECK(bench.port.state == SectorPort::FAILED);
 }
 
+// A raw request goes out as it stands, with no look at the image's shape.
+static void testRaw()
+{
+  Bench bench(4069);
+
+  bench.port.raw = true;
+  bench.port.write = false;
+  bench.port.drive = 1;
+  bench.port.lsn = 4068;
+  bench.port.state = SectorPort::REQUESTED;
+  CHECK(bench.finish() == SectorPort::READY);
+  CHECK(bench.reads == (std::vector<uint32_t> { 4068 }));
+  CHECK(bench.holds(4068));
+
+  bench.reads.clear();
+  bench.port.lsn = 4069;
+  bench.port.state = SectorPort::REQUESTED;
+  CHECK(bench.finish() == SectorPort::FAILED);
+
+  bench.port.write = true;
+  bench.port.lsn = 3000;
+  for (unsigned idx = 0; idx < SectorPort::SECTOR_SIZE; idx++)
+    bench.port.data[idx] = idx;
+  bench.port.state = SectorPort::REQUESTED;
+  CHECK(bench.finish() == SectorPort::READY);
+  CHECK(bench.writes == (std::vector<uint32_t> { 3000 }));
+  CHECK(bench.written[5] == 5);
+}
+
 static void testNoDisk()
 {
   Bench bench(0);
@@ -311,6 +340,7 @@ int main()
   testSides();
   testOS9();
   testWrite();
+  testRaw();
   testNoDisk();
   testBadAddress();
   testTimeout();

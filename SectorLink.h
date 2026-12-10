@@ -10,8 +10,9 @@
 // must hand every incoming byte to receive() and not to the CoCo.
 // No hardware access: bytes to send are returned to the caller.
 //
-// The host says nothing of an image's shape, so the number of sides is
-// worked out before a drive is first used: from the OS-9 description in
+// A raw request is sent as it stands. For the rest, the host says nothing of
+// an image's shape, so the number of sides is worked out before a drive is
+// first used: from the OS-9 description in
 // sector 0 if there is one, otherwise two sides only for an image of exactly
 // 80 double-sided tracks. Nor does it say when an image is changed, so the
 // answer is dropped once a drive has gone unused for GEOMETRY_MS.
@@ -48,25 +49,29 @@ public:
         uint8_t &known = _sides[_port.drive];
         uint32_t lsn;
 
-        if (known && nowMs - _used[_port.drive] >= GEOMETRY_MS)
-          known = 0;
-        if (!known) {
-          if (_probe == Probe::NONE)
-            _probe = Probe::FIRST;
-          lsn = _probe == Probe::FIRST ? 0
-            : DOUBLE_SIDED_SECTORS - (_probe == Probe::LAST);
-        }
+        if (_port.raw)
+          lsn = _port.lsn;
         else {
-          _used[_port.drive] = nowMs;
-          if (_port.side >= known || _port.sector < 1
-              || _port.sector > SECTORS_PER_TRACK) {
-            _port.state = SectorPort::FAILED;
-            return 0;
+          if (known && nowMs - _used[_port.drive] >= GEOMETRY_MS)
+            known = 0;
+          if (!known) {
+            if (_probe == Probe::NONE)
+              _probe = Probe::FIRST;
+            lsn = _probe == Probe::FIRST ? 0
+              : DOUBLE_SIDED_SECTORS - (_probe == Probe::LAST);
           }
-          lsn = (_port.track * known + _port.side) * SECTORS_PER_TRACK
-            + _port.sector - 1;
+          else {
+            _used[_port.drive] = nowMs;
+            if (_port.side >= known || _port.sector < 1
+                || _port.sector > SECTORS_PER_TRACK) {
+              _port.state = SectorPort::FAILED;
+              return 0;
+            }
+            lsn = (_port.track * known + _port.side) * SECTORS_PER_TRACK
+              + _port.sector - 1;
+          }
         }
-        out[0] = _port.write && known ? OP_WRITE : OP_READEX;
+        out[0] = _port.write && (known || _port.raw) ? OP_WRITE : OP_READEX;
         out[1] = _port.drive;
         out[2] = lsn >> 16;
         out[3] = lsn >> 8;

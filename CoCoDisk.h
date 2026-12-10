@@ -9,6 +9,7 @@
 
 #ifdef HALT_PIN
 
+#include "CoCoSDC.h"
 #include "SectorLink.h"
 #include "WD1773.h"
 #include <pico/stdlib.h>
@@ -110,6 +111,15 @@ public:
       piece();
   }
 
+  // For sdcSecondRead(). Call while the read state machine waits for a byte,
+  // with the offsets in its program of that wait and of its hold loop.
+  void setReadMachine(PIO pio, unsigned sm, unsigned fetchOffset, unsigned holdOffset) {
+    _readTx = &pio->txf[sm];
+    _readExec = &pio->sm[sm].instr;
+    _readAddress = &pio->sm[sm].addr;
+    _readHold = pio->sm[sm].addr - fetchOffset + holdOffset;
+  }
+
   // False while there is nothing for run() to do. A set latch counts: RESET
   // has to clear it.
   inline bool busy() const { return _fdc.active() || _pending || _haltLow || _latch; }
@@ -172,10 +182,12 @@ public:
 private:
   SectorPort _port;
   WD1773 _fdc { _port };
+  CoCoSDC _sdc { _port };
 
 public:
   // Other core: the host link that fetches sectors.
   SectorLink link { _port };
+  SDCProbe probe;
 
 private:
   uint8_t _latch = 0;
@@ -186,6 +198,13 @@ private:
   bool _haltEnable = false, _haltLow = false, _nmiLow = false;
   bool _inReset = false;
   uint32_t _haltSince = 0;
+  io_wo_32 *_readTx = nullptr;
+  io_rw_32 *_readExec = nullptr;
+  io_ro_32 *_readAddress = nullptr;
+  unsigned _readHold = 0;
+
+  void sdcAfterRead(uint8_t reg);
+  bool sdcSecondRead(uint16_t addr, uint8_t value);
 
   void piece();
   void settle();
@@ -217,6 +236,12 @@ private:
   }
 
   inline void refresh() {
+    if (_sdc.enabled()) {
+      _sdc.poll();
+      for (unsigned reg = 0; reg <= WD1773::REG_MASK; reg++)
+        _ready[reg] = _sdc.peek(reg);
+      return;
+    }
     _ready[WD1773::REG_TRACK] = _fdc.trackRegister();
     _ready[WD1773::REG_SECTOR] = _fdc.sectorRegister();
     _ready[WD1773::REG_DATA] = _fdc.dataRegister();
@@ -249,6 +274,10 @@ private:
 DISK_FUNC void CoCoDisk::afterRead(uint16_t addr)
 {
   waitCycleEnd();
+  if (_sdc.enabled()) {
+    sdcAfterRead(addr & WD1773::REG_MASK);
+    return;
+  }
   _fdc.acknowledge(addr & WD1773::REG_MASK);
   updatePins();
   if (_fromRom) {
@@ -272,6 +301,14 @@ DISK_FUNC void CoCoDisk::write(uint16_t addr, uint8_t value)
 
     // The chip may have finished something since it was last looked at, and
     // would refuse a command it still believed itself busy for.
+    if (_sdc.enabled()) {
+      _sdc.write(reg, value);
+      if (pair)
+        _sdc.write(reg + 1, second);
+      refresh();
+      _fromRom = false;
+      return;
+    }
     for (unsigned idx = 0; idx < CATCH_UP_TICKS && _fdc.tick(now); idx++)
       ;
     _fdc.write(reg, value, now);
@@ -282,6 +319,12 @@ DISK_FUNC void CoCoDisk::write(uint16_t addr, uint8_t value)
     int drive = WD1773::NO_DRIVE;
 
     _latch = value;
+    if (value == CoCoSDC::LATCH_VALUE) {
+      _sdc.enable();
+      value = 0;
+    }
+    else
+      _sdc.disable();
     if (value & LATCH_DRIVE0)
       drive = 0;
     else if (value & LATCH_DRIVE1)
@@ -309,12 +352,52 @@ DISK_FUNC void CoCoDisk::hardReset()
 {
   _fdc.reset();
   _fdc.select(WD1773::NO_DRIVE, false, false);
+  _sdc.disable();
   _latch = 0;
   _haltEnable = false;
   updatePins();
   refresh();
   _pending = 0;
   _fromRom = false;
+}
+
+// Software polls in Command Mode, so the host's answer is looked for on
+// each read.
+DISK_FUNC void CoCoDisk::sdcAfterRead(uint8_t reg)
+{
+  if (reg == CoCoSDC::REG_DATA_A && _sdc.sendsPairs()
+      && sdcSecondRead(FDC_BASE + CoCoSDC::REG_DATA_B, _ready[CoCoSDC::REG_DATA_B]))
+    reg = CoCoSDC::REG_DATA_B;
+  _sdc.afterRead(reg);
+  refresh();
+  _fromRom = false;
+}
+
+// LDD reads both data registers on back-to-back cycles. Where the select
+// line stays low between them the select detector reports only the first,
+// and the read state machine is still driving its byte: the second is put
+// on the pins in its place.
+DISK_FUNC bool CoCoDisk::sdcSecondRead(uint16_t addr, uint8_t value)
+{
+  constexpr unsigned HOLD_LOOP = 4;
+  unsigned spins = 0;
+
+  while (!gpio_get(CLOCK_PIN) && ++spins < SPIN_LIMIT)
+    ;
+
+  BusSignals next;
+  next.combined = sio_hw->gpio_in;
+  // Its hold loop is HOLD_LOOP instructions long and uses the shift register
+  // everywhere but at the top, where it stays while E is high.
+  if (next.scs || !next.rw || next.addr != addr
+      || *_readAddress - _readHold >= HOLD_LOOP)
+    return false;
+  for (spins = 0; *_readAddress != _readHold && spins < HOLD_LOOP; spins++)
+    ;
+  *_readTx = value;
+  *_readExec = pio_encode_pull(false, false);
+  *_readExec = pio_encode_out(pio_pins, DATA_WIDTH);
+  return true;
 }
 
 // Brings the controller fully up to date in one go.
@@ -358,6 +441,9 @@ public:
   inline void afterRomRead() {}
   static inline bool romSelected() { return true; }
   template <typename BusQuiet> inline void run(BusQuiet) {}
+  struct NoProbe {
+    inline unsigned dataWrite(uint8_t) { return 0; }
+  } probe;
   struct NoLink {
     static constexpr unsigned MAX_SEND = 1;
     inline bool active() const { return false; }

@@ -6,15 +6,17 @@
 // One sector in transit between the controller and whatever holds the disk
 // image. The controller moves IDLE->REQUESTED and any result->IDLE; the
 // servicing side moves REQUESTED->READY, FAILED or DENIED (write-protected).
-// For a write, `data` is filled before the request.
+// For a write, `data` is filled before the request. A `raw` request names
+// the sector by `lsn` and the image is taken as a plain array of sectors.
 struct SectorPort {
   enum State : uint8_t { IDLE, REQUESTED, READY, FAILED, DENIED };
   static constexpr unsigned SECTOR_SIZE = 256;
   static constexpr unsigned SECTORS_PER_TRACK = 18;
 
   volatile State state = IDLE;
-  bool write = false;
+  bool write = false, raw = false;
   uint8_t drive = 0, track = 0, side = 0, sector = 0;
+  uint32_t lsn = 0;
   uint8_t data[SECTOR_SIZE];
 };
 
