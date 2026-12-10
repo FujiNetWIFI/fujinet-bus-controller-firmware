@@ -298,6 +298,7 @@ FDC_FUNC void WD1773::advance(uint32_t now)
     }
     _port.write = false;
     _port.raw = false;
+    _port.measure = false;
     _port.drive = _drive;
     _port.track = _idOnly ? _head[_drive] : _track;
     _port.side = _side;
@@ -380,6 +381,7 @@ FDC_FUNC void WD1773::advance(uint32_t now)
     }
     _port.write = true;
     _port.raw = false;
+    _port.measure = false;
     _port.drive = _drive;
     _port.track = _track;
     _port.side = _side;

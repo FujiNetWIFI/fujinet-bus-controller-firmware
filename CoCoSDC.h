@@ -4,9 +4,14 @@
 #include "WD1773.h"
 #include <cstdint>
 
+// Kept out of line: poll() is in the caller's per-byte path.
+#ifndef COCOSDC_SLOW
+#define COCOSDC_SLOW [[gnu::noinline]]
+#endif
+
 // The CoCo SDC's Command Mode: sectors read and written by number through
-// the disk controller's registers. Only the two logical sector commands. No
-// hardware access.
+// the disk controller's registers. Only the two logical sector commands and
+// the image size query. No hardware access.
 class CoCoSDC {
 public:
   enum Register : uint8_t { REG_COMMAND = 0, REG_STATUS = 0, REG_PARAM1, REG_DATA_A, REG_DATA_B };
@@ -23,10 +28,15 @@ public:
     CMD_GROUP        = 0xF0,
     CMD_READ         = 0x80,
     CMD_WRITE        = 0xA0,
+    CMD_EXTENDED     = 0xC0,   // REG_PARAM1 says which
     CMD_DRIVE        = 0x01,
     CMD_SINGLE_SIDED = 0x02,   // the LSN counts one side per track
     CMD_BYTE_WIDE    = 0x04,   // data through REG_DATA_B alone
   };
+
+  // The one extended command: the sector count comes back in the three
+  // parameter registers, high byte first.
+  static constexpr uint8_t QUERY_SIZE = 'Q';
 
   // The control latch value that selects Command Mode.
   static constexpr uint8_t LATCH_VALUE = 0x43;
@@ -40,14 +50,24 @@ public:
     _enabled = true;
     _state = State::IDLE;
     _status = 0;
+    _replied = false;
     _param[0] = _param[1] = _param[2] = 0;
   }
+
+  // True once a command has left an answer in the parameter registers.
+  inline bool replied() const { return _replied; }
+  inline uint8_t reply(uint8_t reg) const { return _param[reg - REG_PARAM1]; }
 
   // A request still with the host is left for the port's next user.
   void disable() { _enabled = false; }
 
   // Call before peek(REG_STATUS): the host answers at any time.
-  void poll() {
+  inline void poll() {
+    if (_state >= State::START)
+      advance();
+  }
+
+  COCOSDC_SLOW void advance() {
     switch (_state) {
     case State::START:
       if (_port.state == SectorPort::REQUESTED)
@@ -58,6 +78,8 @@ public:
         _status = ST_BUSY | ST_READY;
         _state = State::COLLECT;
       }
+      else if ((_command & CMD_GROUP) == CMD_EXTENDED)
+        measure();
       else
         request(false, State::FETCH);
       return;
@@ -74,8 +96,11 @@ public:
       return;
 
     case State::STORE:
-      if (_port.state == SectorPort::READY)
+      if (_port.state == SectorPort::READY) {
+        if (_port.measure)
+          reply();
         finish(0);
+      }
       else if (_port.state == SectorPort::DENIED)
         fail(ST_WRITE_PROTECT);
       else if (_port.state != SectorPort::REQUESTED)
@@ -114,7 +139,8 @@ public:
       uint8_t group = value & CMD_GROUP;
 
       _command = value;
-      if (group != CMD_READ && group != CMD_WRITE) {
+      if (group != CMD_READ && group != CMD_WRITE
+          && (group != CMD_EXTENDED || _param[0] != QUERY_SIZE)) {
         _state = State::IDLE;
         _status = ST_FAILED;
         return;
@@ -140,10 +166,11 @@ public:
   }
 
 private:
-  enum class State : uint8_t { IDLE, START, FETCH, SEND, COLLECT, STORE };
+  // From START on, the host's answer is awaited.
+  enum class State : uint8_t { IDLE, SEND, COLLECT, START, FETCH, STORE };
 
   SectorPort &_port;
-  bool _enabled = false;
+  bool _enabled = false, _replied = false;
   State _state = State::IDLE;
   uint8_t _status = 0, _command = 0;
   uint8_t _param[3] {};
@@ -164,6 +191,7 @@ private:
 
     _port.state = SectorPort::IDLE;
     _port.write = write;
+    _port.measure = false;
     _port.drive = _command & CMD_DRIVE;
     _port.raw = !(_command & CMD_SINGLE_SIDED);
     _port.lsn = lsn;
@@ -182,28 +210,51 @@ private:
     _state = next;
     _port.state = SectorPort::REQUESTED;
   }
+
+  // Waits for its answer as a write does.
+  void measure() {
+    _port.state = SectorPort::IDLE;
+    _port.write = false;
+    _port.raw = true;
+    _port.measure = true;
+    _port.drive = _command & CMD_DRIVE;
+    _state = State::STORE;
+    _port.state = SectorPort::REQUESTED;
+  }
+
+  void reply() {
+    _param[0] = _port.lsn >> 16;
+    _param[1] = _port.lsn >> 8;
+    _param[2] = _port.lsn;
+    _replied = true;
+  }
 };
 
 // Software looks for a CoCo SDC by writing PROBE and then 0 to its flash data
-// register, reading the flash control register after each. On the cart the
-// first is the host's data port, where PROBE opens a DriveWire message
-// (channel, a spare byte, count, data) that would swallow the next request.
-// The 0 becomes its channel; PADDING more zeros make it an empty message.
+// register, reading the flash control register after each: the two readings
+// must differ in exactly the ECHOED bits. On the cart the first register is
+// the host's data port, where PROBE opens a DriveWire message (channel, a
+// spare byte, count, data) that would swallow the next request. The 0
+// becomes its channel; PADDING more zeros make it an empty message.
 class SDCProbe {
 public:
   static constexpr uint16_t FLASH_CONTROL = 0xFF43;
   static constexpr uint8_t PROBE = 0x64;
+  static constexpr uint8_t ECHOED = 0x60;
   static constexpr unsigned PADDING = 2;
 
-  inline void controlRead() {
+  // Returns the flash control register.
+  inline uint8_t controlRead() {
     if (_step == Step::WRITTEN)
       _step = Step::READ;
+    return _data & ECHOED;
   }
 
   // Returns how many zeros to send to the host after `value`.
   inline unsigned dataWrite(uint8_t value) {
     bool closes = _step == Step::READ && value == 0;
 
+    _data = value;
     _step = value == PROBE ? Step::WRITTEN : Step::NONE;
     return closes ? PADDING : 0;
   }
@@ -211,6 +262,7 @@ public:
 private:
   enum class Step : uint8_t { NONE, WRITTEN, READ };
   Step _step = Step::NONE;
+  uint8_t _data = 0;
 };
 
 #endif // COCOSDC_H

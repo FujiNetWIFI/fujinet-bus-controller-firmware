@@ -88,7 +88,7 @@ struct Bench {
 
   // Runs until the pending request has an answer.
   SectorPort::State finish() {
-    for (unsigned idx = 0; idx < 8 && port.state == SectorPort::REQUESTED; idx++) {
+    for (unsigned idx = 0; idx < 64 && port.state == SectorPort::REQUESTED; idx++) {
       size_t sent = link.poll(now, out);
       if (sent)
         answer(sent);
@@ -97,8 +97,18 @@ struct Bench {
     return port.state;
   }
 
+  SectorPort::State measure(uint8_t drive) {
+    port.raw = true;
+    port.write = false;
+    port.measure = true;
+    port.drive = drive;
+    port.state = SectorPort::REQUESTED;
+    return finish();
+  }
+
   SectorPort::State raw(uint8_t drive, uint32_t lsn, bool write = false) {
     port.raw = true;
+    port.measure = false;
     port.write = write;
     port.drive = drive;
     port.lsn = lsn;
@@ -447,6 +457,47 @@ static void testReadAheadEnds()
   CHECK(silent.raw(1, 10) == SectorPort::READY && silent.holds(10));
 }
 
+static void testMeasure()
+{
+  for (uint32_t sectors : { 1u, 2u, 3u, 630u, 720u, 4068u, 524268u, 0xFFFFFFu, 0x1000000u }) {
+    Bench bench(sectors);
+
+    for (unsigned idx = 0; idx < SectorPort::SECTOR_SIZE; idx++)
+      bench.port.data[idx] = idx;
+    CHECK(bench.measure(1) == SectorPort::READY && bench.port.lsn == sectors);
+    CHECK(bench.reads.size() <= 50);
+    for (unsigned idx = 0; idx < SectorPort::SECTOR_SIZE; idx++)
+      CHECK(bench.port.data[idx] == idx);
+
+    // Kept, until the CoCo talks to the host or the image grows.
+    size_t reads = bench.reads.size();
+    CHECK(bench.measure(1) == SectorPort::READY && bench.port.lsn == sectors);
+    CHECK(bench.reads.size() == reads);
+    CHECK(bench.raw(1, 0, true) == SectorPort::READY);
+    CHECK(bench.measure(1) == SectorPort::READY && bench.reads.size() == reads);
+    bench.link.forget();
+    CHECK(bench.measure(1) == SectorPort::READY && bench.port.lsn == sectors);
+    CHECK(bench.reads.size() > reads);
+  }
+
+  Bench empty(0);
+  CHECK(empty.measure(0) == SectorPort::FAILED);
+  CHECK(empty.raw(0, 0) == SectorPort::FAILED);
+
+  Bench grown(630);
+  CHECK(grown.measure(0) == SectorPort::READY && grown.port.lsn == 630);
+  grown.sectors = 631;
+  CHECK(grown.raw(0, 630, true) == SectorPort::READY);
+  CHECK(grown.measure(0) == SectorPort::READY && grown.port.lsn == 631);
+
+  Bench idle(630);
+  CHECK(idle.measure(0) == SectorPort::READY);
+  size_t reads = idle.reads.size();
+  idle.now += SectorLink::GEOMETRY_MS;
+  idle.idle(2);
+  CHECK(idle.measure(0) == SectorPort::READY && idle.reads.size() > reads);
+}
+
 int main()
 {
   testRead();
@@ -457,6 +508,7 @@ int main()
   testReadAhead();
   testCacheDropped();
   testReadAheadEnds();
+  testMeasure();
   testNoDisk();
   testBadAddress();
   testTimeout();

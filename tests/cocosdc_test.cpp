@@ -160,14 +160,39 @@ static void testUnsupported()
   CHECK(bench.port.state == SectorPort::IDLE);
 }
 
+static void testQuerySize()
+{
+  Bench bench;
+
+  bench.command(0xC1, CoCoSDC::QUERY_SIZE << 16);
+  CHECK(bench.status() == CoCoSDC::ST_BUSY && !bench.sdc.replied());
+  CHECK(bench.port.state == SectorPort::REQUESTED && bench.port.measure);
+  CHECK(bench.port.drive == 1 && !bench.port.write);
+  bench.port.lsn = 0x07FFEC;
+  bench.port.state = SectorPort::READY;
+  CHECK(bench.status() == 0 && bench.sdc.replied());
+  CHECK(bench.sdc.peek(CoCoSDC::REG_PARAM1) == 0x07);
+  CHECK(bench.sdc.reply(CoCoSDC::REG_DATA_A) == 0xFF);
+  CHECK(bench.sdc.reply(CoCoSDC::REG_DATA_B) == 0xEC);
+
+  bench.command(0x80, 5);
+  CHECK(!bench.port.measure);
+
+  Bench empty;
+  empty.command(0xC0, CoCoSDC::QUERY_SIZE << 16);
+  empty.port.state = SectorPort::FAILED;
+  CHECK(empty.status() == (CoCoSDC::ST_FAILED | CoCoSDC::ST_INVALID));
+  CHECK(!empty.sdc.replied());
+}
+
 static void testProbe()
 {
   SDCProbe probe;
 
   CHECK(probe.dataWrite(SDCProbe::PROBE) == 0);
-  probe.controlRead();
+  uint8_t first = probe.controlRead();
   CHECK(probe.dataWrite(0) == SDCProbe::PADDING);
-  probe.controlRead();
+  CHECK((first ^ probe.controlRead()) == SDCProbe::ECHOED);
   CHECK(probe.dataWrite(0) == 0);
 
   // A DriveWire message that starts with the same byte is left alone.
@@ -187,6 +212,7 @@ int main()
   testWrite();
   testWaitsForPort();
   testUnsupported();
+  testQuerySize();
   testProbe();
   if (failures) {
     printf("%d failure(s)\n", failures);

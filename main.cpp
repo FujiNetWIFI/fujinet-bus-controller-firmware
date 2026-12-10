@@ -137,8 +137,8 @@ static void __noinline __time_critical_func(disk_service)(void)
 
 #define BUS_READ (1u << RW_PIN)
 
-// The serial port's reads. Through event() the reply is late; inlined, they
-// cost the bus loop its registers.
+// The serial port's reads, and the SDC probe's. Through event() the reply is
+// late; inlined, they cost the bus loop its registers.
 static bool __noinline __time_critical_func(serial_read)(uint32_t event, io_wo_32 *txf)
 {
   event &= BUS_READ | 0xFFFF;
@@ -148,6 +148,10 @@ static bool __noinline __time_critical_func(serial_read)(uint32_t event, io_wo_3
     *txf = (sio_hw->fifo_st & SIO_FIFO_ST_VLD_BITS ? IO_FLAG_AVAIL : 0x00)
       | (user_rom.isClosed() ? IO_FLAG_USERROM_READY : 0x00)
       | NOTIFY_STATUS;
+#ifdef HALT_PIN
+  else if (event == (BUS_READ | SDCProbe::FLASH_CONTROL))
+    *txf = disk.probe.controlRead();
+#endif
   else
     return false;
   return true;
@@ -360,10 +364,6 @@ void __time_critical_func(romulan)(void)
     // The bus loop answers the controller's reads.
     if (CoCoDisk::isSelected(bus) && Mapper::isWrite(bus))
       disk.write(bus.addr, bus.data);
-#ifdef HALT_PIN
-    if (bus.addr == SDCProbe::FLASH_CONTROL && !Mapper::isWrite(bus))
-      disk.probe.controlRead();
-#endif
     // A ROM must not drive the bus while the CPU is writing.
     if (Mapper::isWrite(bus) && !(IO_BASE <= bus.addr && bus.addr < IO_TOP)) {
       last_bus_state = bus.combined;

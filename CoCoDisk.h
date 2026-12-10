@@ -9,12 +9,13 @@
 
 #ifdef HALT_PIN
 
+#define DISK_FUNC __attribute__((noinline, section(".time_critical.cocodisk")))
+#define COCOSDC_SLOW __attribute__((noinline, section(".time_critical.cocosdc")))
+
 #include "CoCoSDC.h"
 #include "SectorLink.h"
 #include "WD1773.h"
 #include <pico/stdlib.h>
-
-#define DISK_FUNC __attribute__((noinline, section(".time_critical.cocodisk")))
 
 class CoCoDisk {
 public:
@@ -190,6 +191,9 @@ public:
 private:
   uint8_t _latch = 0;
   uint8_t _ready[4] {};
+  // REPLY: Command Mode has ended and the floppy registers hold its reply.
+  enum class Reads : uint8_t { FLOPPY, COMMAND_MODE, REPLY };
+  Reads _reads = Reads::FLOPPY;
   enum : uint8_t { PEND_REFRESH = 1, PEND_PINS = 2 };
   uint8_t _pending = 0;
   bool _fromRom = false;
@@ -208,6 +212,8 @@ public:
 
 private:
   void sdcAfterRead(uint8_t reg);
+  void replyAfterRead(uint8_t reg);
+  void leaveCommandMode();
   bool sdcSecondRead(uint16_t addr, uint8_t value);
 
   void piece();
@@ -278,8 +284,11 @@ private:
 DISK_FUNC void CoCoDisk::afterRead(uint16_t addr)
 {
   waitCycleEnd();
-  if (_sdc.enabled()) {
-    sdcAfterRead(addr & WD1773::REG_MASK);
+  if (_reads != Reads::FLOPPY) {
+    if (_reads == Reads::COMMAND_MODE)
+      sdcAfterRead(addr & WD1773::REG_MASK);
+    else
+      replyAfterRead(addr & WD1773::REG_MASK);
     return;
   }
   _fdc.acknowledge(addr & WD1773::REG_MASK);
@@ -325,10 +334,11 @@ DISK_FUNC void CoCoDisk::write(uint16_t addr, uint8_t value)
     _latch = value;
     if (value == CoCoSDC::LATCH_VALUE) {
       _sdc.enable();
+      _reads = Reads::COMMAND_MODE;
       value = 0;
     }
-    else
-      _sdc.disable();
+    else if (_reads != Reads::FLOPPY)
+      leaveCommandMode();
     if (value & LATCH_DRIVE0)
       drive = 0;
     else if (value & LATCH_DRIVE1)
@@ -357,11 +367,43 @@ DISK_FUNC void CoCoDisk::hardReset()
   _fdc.reset();
   _fdc.select(WD1773::NO_DRIVE, false, false);
   _sdc.disable();
+  _reads = Reads::FLOPPY;
   _latch = 0;
   _haltEnable = false;
   updatePins();
   refresh();
   _pending = 0;
+  _fromRom = false;
+}
+
+// Software reads a reply after leaving Command Mode, from the floppy
+// controller's registers.
+DISK_FUNC void CoCoDisk::leaveCommandMode()
+{
+  bool replied = _sdc.enabled() && _sdc.replied();
+
+  _reads = replied ? Reads::REPLY : Reads::FLOPPY;
+  if (replied) {
+    uint32_t now = time_us_32();
+
+    for (uint8_t reg = WD1773::REG_TRACK; reg <= WD1773::REG_DATA; reg++)
+      _fdc.write(reg, _sdc.reply(reg), now);
+  }
+  _sdc.disable();
+}
+
+// A reply's last two bytes are read as one 16-bit value. It is let go at the
+// next latch write or status read.
+DISK_FUNC void CoCoDisk::replyAfterRead(uint8_t reg)
+{
+  if (reg == WD1773::REG_SECTOR
+      && sdcSecondRead(FDC_BASE + WD1773::REG_DATA, _ready[WD1773::REG_DATA]))
+    reg = WD1773::REG_DATA;
+  else if (reg == WD1773::REG_STATUS)
+    _reads = Reads::FLOPPY;
+  _fdc.acknowledge(reg);
+  updatePins();
+  settle();
   _fromRom = false;
 }
 
