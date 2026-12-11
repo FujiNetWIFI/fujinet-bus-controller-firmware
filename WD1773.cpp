@@ -307,8 +307,11 @@ FDC_FUNC void WD1773::advance(uint32_t now)
     _state = State::FETCH_WAIT;
     return;
 
-  case State::FETCH_WAIT:
-    if (_port.state == SectorPort::READY) {
+  case State::FETCH_WAIT: {
+    // Read once: the host's side changes it at any time.
+    SectorPort::State answer = _port.state;
+
+    if (answer == SectorPort::READY) {
       _port.state = SectorPort::IDLE;
       _index = 0;
       _length = SectorPort::SECTOR_SIZE;
@@ -317,13 +320,14 @@ FDC_FUNC void WD1773::advance(uint32_t now)
       _state = State::READ_BYTE;
       _deadline = now + ID_TO_DATA_US;
     }
-    else if (_port.state != SectorPort::REQUESTED) {
+    else if (answer != SectorPort::REQUESTED) {
       _port.state = SectorPort::IDLE;
       finishAfter(ST_RNF, _searchStart, SEARCH_TIMEOUT_US);
     }
     else if (now - _searchStart >= HOST_TIMEOUT_US)
       finish(ST_RNF);
     return;
+  }
 
   case State::READ_BYTE:
     if (_drqFlag)

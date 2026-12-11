@@ -68,9 +68,12 @@ public:
   }
 
   COCOSDC_SLOW void advance() {
+    // Read once: the host's side changes it at any time.
+    SectorPort::State answer = _port.state;
+
     switch (_state) {
     case State::START:
-      if (_port.state == SectorPort::REQUESTED)
+      if (answer == SectorPort::REQUESTED)
         return;
       if ((_command & CMD_GROUP) == CMD_WRITE) {
         _port.state = SectorPort::IDLE;
@@ -85,25 +88,25 @@ public:
       return;
 
     case State::FETCH:
-      if (_port.state == SectorPort::READY) {
+      if (answer == SectorPort::READY) {
         _port.state = SectorPort::IDLE;
         _index = 0;
         _status = ST_BUSY | ST_READY;
         _state = State::SEND;
       }
-      else if (_port.state != SectorPort::REQUESTED)
+      else if (answer != SectorPort::REQUESTED)
         fail(ST_INVALID);
       return;
 
     case State::STORE:
-      if (_port.state == SectorPort::READY) {
+      if (answer == SectorPort::READY) {
         if (_port.measure)
           reply();
         finish(0);
       }
-      else if (_port.state == SectorPort::DENIED)
+      else if (answer == SectorPort::DENIED)
         fail(ST_WRITE_PROTECT);
-      else if (_port.state != SectorPort::REQUESTED)
+      else if (answer != SectorPort::REQUESTED)
         fail(ST_INVALID);
       return;
 
