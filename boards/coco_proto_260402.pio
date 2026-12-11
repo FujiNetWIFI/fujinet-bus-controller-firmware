@@ -134,7 +134,7 @@ void send_bus_init_setup(sm_setup_t *setup)
 
 	mov y, null                    ; y = 0, the "deselected" comparator
 .wrap_target
-check_fifo:
+public check_fifo:
 	pull block                     ; get byte to write
 	out pins, DATA_WIDTH           ; stage byte on D0-D7 (still inputs, Hi-Z)
 	mov osr, ~null                 ; put a whole bunch of 1s in OSR
@@ -145,7 +145,7 @@ drive:
 
 	; Release only once E is low and we're deselected: the 6809
 	; latches read data on E's falling edge.
-wait_deselected:
+public wait_deselected:
 	jmp pin wait_deselected        ; E high
 	mov osr, ~pins                 ; read the select pins
 	out x, NUM_SEL

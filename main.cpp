@@ -137,8 +137,8 @@ static void __noinline __time_critical_func(disk_service)(void)
 
 #define BUS_READ (1u << RW_PIN)
 
-// The serial port's reads. Through event() the reply is late; inlined, they
-// cost the bus loop its registers.
+// The serial port's reads, and the SDC probe's. Through event() the reply is
+// late; inlined, they cost the bus loop its registers.
 static bool __noinline __time_critical_func(serial_read)(uint32_t event, io_wo_32 *txf)
 {
   event &= BUS_READ | 0xFFFF;
@@ -148,6 +148,10 @@ static bool __noinline __time_critical_func(serial_read)(uint32_t event, io_wo_3
     *txf = (sio_hw->fifo_st & SIO_FIFO_ST_VLD_BITS ? IO_FLAG_AVAIL : 0x00)
       | (user_rom.isClosed() ? IO_FLAG_USERROM_READY : 0x00)
       | NOTIFY_STATUS;
+#ifdef HALT_PIN
+  else if (event == (BUS_READ | SDCProbe::FLASH_CONTROL))
+    *txf = disk.probe.controlRead();
+#endif
   else
     return false;
   return true;
@@ -266,6 +270,10 @@ void setup_pio_irq_logic()
     read_init_setup(&read_setup);
     setup_state_machine(&state_machine[PSM_READ], &read_setup);
   }
+#ifdef HALT_PIN
+  disk.setReadMachine(state_machine[PSM_READ].pio, state_machine[PSM_READ].sm,
+                      read_offset_check_fifo, read_offset_wait_deselected);
+#endif
 
 #ifdef BOARD_coco_proto_260402
   // FIXME - doesn't belong here
@@ -385,6 +393,8 @@ void __time_critical_func(romulan)(void)
         break;
       case IO_PUTC: // Write byte
         sio_hw->fifo_wr = bus.combined;
+        for (unsigned count = disk.probe.dataWrite(bus.data); count; count--)
+          sio_hw->fifo_wr = 0;
         break;
 
       case IO_CONTROL: // Write control reg
@@ -874,6 +884,7 @@ int main()
 
     if (serial_ready && !ring_tx.isEmpty() && !disk.link.active()) {
       last_dw_seen = now;
+      disk.link.forget();
       tx_drain();
     }
   }
