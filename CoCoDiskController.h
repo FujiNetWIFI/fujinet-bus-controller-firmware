@@ -1,23 +1,19 @@
-#ifndef COCODISK_H
-#define COCODISK_H
+#ifndef COCODISKCONTROLLER_H
+#define COCODISKCONTROLLER_H
 
-// Include once, from main.cpp, after board_defs.h. A board gets the disk
-// controller by defining HALT_PIN, NMI_PIN, DISK_LATCH and FDC_BASE in its
-// .pio file and building WD1773.cpp (see CMakeLists.txt).
-
-#include <cstdint>
-
-#ifdef HALT_PIN
+// The CoCo's floppy disk controller cartridge, with the CoCo SDC's Command
+// Mode. Include through BoardDiskController.h.
 
 #define DISK_FUNC __attribute__((noinline, section(".time_critical.cocodisk")))
 #define COCOSDC_SLOW __attribute__((noinline, section(".time_critical.cocosdc")))
 
 #include "CoCoSDC.h"
+#include "DiskController.h"
 #include "SectorLink.h"
 #include "WD1773.h"
 #include <pico/stdlib.h>
 
-class CoCoDisk {
+class CoCoDiskController final : public DiskController {
 public:
   enum : uint8_t {
     LATCH_DRIVE0      = 0x01,
@@ -30,7 +26,7 @@ public:
     LATCH_HALT_ENABLE = 0x80,
   };
 
-  void init() {
+  void init() override {
     // nextCycleWrite() times itself with the cycle counter.
     m33_hw->demcr |= M33_DEMCR_TRCENA_BITS;
     m33_hw->dwt_ctrl |= M33_DWT_CTRL_CYCCNTENA_BITS;
@@ -44,13 +40,13 @@ public:
   }
 
   // Address and direction in one test.
-  static inline bool isRegisterRead(BusSignals bus) {
+  inline bool isRegisterRead(BusSignals bus) const override {
     constexpr uint32_t READ = 1u << RW_PIN;
     return (bus.combined & (READ | (uint16_t) ~WD1773::REG_MASK))
       == (READ | FDC_BASE);
   }
 
-  static inline bool isSelected(BusSignals bus) {
+  inline bool isSelected(BusSignals bus) const override {
     return (bus.addr & (uint16_t) ~WD1773::REG_MASK) == FDC_BASE
       || (bus.addr == DISK_LATCH && !bus.rw);
   }
@@ -58,13 +54,13 @@ public:
   // The select detector can fire on the cycle after an answered read, with
   // no select line asserted. A ROM byte served then is fatal to software
   // running from RAM in the ROM window (OS-9).
-  static inline bool romSelected() { return !gpio_get(CTS_PIN); }
+  inline bool romSelected() const override { return !gpio_get(CTS_PIN); }
 
   // Bus core. A read must be answered within the bus cycle, at up to
   // 1.78MHz, so the answer is kept ready and the work is done afterwards.
-  inline uint8_t peek(uint16_t addr) const { return _ready[addr & WD1773::REG_MASK]; }
-  void afterRead(uint16_t addr);
-  void write(uint16_t addr, uint8_t value);
+  inline uint8_t peek(uint16_t addr) const override { return _ready[addr & WD1773::REG_MASK]; }
+  void afterRead(uint16_t addr) override;
+  void write(uint16_t addr, uint8_t value) override;
 
   // Bounds a wait on E, so that a stopped clock cannot hang the bus core.
   static constexpr unsigned SPIN_LIMIT = 400;
@@ -112,18 +108,17 @@ public:
       piece();
   }
 
-  // For sdcSecondRead(). Call while the read state machine waits for a byte,
-  // with the offsets in its program of that wait and of its hold loop.
-  void setReadMachine(PIO pio, unsigned sm, unsigned fetchOffset, unsigned holdOffset) {
+  // For sdcSecondRead(). Call while the read state machine waits for a byte.
+  void setReadMachine(PIO pio, unsigned sm) override {
     _readTx = &pio->txf[sm];
     _readExec = &pio->sm[sm].instr;
     _readAddress = &pio->sm[sm].addr;
-    _readHold = pio->sm[sm].addr - fetchOffset + holdOffset;
+    _readHold = pio->sm[sm].addr - read_offset_check_fifo + read_offset_wait_deselected;
   }
 
   // False while there is nothing for run() to do. A set latch counts: RESET
   // has to clear it.
-  inline bool busy() const { return _fdc.active() || _pending || _haltLow || _latch; }
+  inline bool busy() const override { return _fdc.active() || _pending || _haltLow || _latch; }
 
   // Called while busy(), once every bus event has been dealt with, until
   // the next one.
@@ -281,7 +276,7 @@ private:
 // HALT and NMI are always settled straight after an access, because the CPU
 // acts on them within an instruction. The rest is too, unless the access
 // came from code running in the cart's ROM: see run().
-DISK_FUNC void CoCoDisk::afterRead(uint16_t addr)
+DISK_FUNC void CoCoDiskController::afterRead(uint16_t addr)
 {
   waitCycleEnd();
   if (_reads != Reads::FLOPPY) {
@@ -301,7 +296,7 @@ DISK_FUNC void CoCoDisk::afterRead(uint16_t addr)
     settle();
 }
 
-DISK_FUNC void CoCoDisk::write(uint16_t addr, uint8_t value)
+DISK_FUNC void CoCoDiskController::write(uint16_t addr, uint8_t value)
 {
   if (addr != DISK_LATCH) {
     uint8_t reg = addr & WD1773::REG_MASK;
@@ -312,8 +307,6 @@ DISK_FUNC void CoCoDisk::write(uint16_t addr, uint8_t value)
       && nextCycleWrite(addr, second);
     uint32_t now = time_us_32();
 
-    // The chip may have finished something since it was last looked at, and
-    // would refuse a command it still believed itself busy for.
     if (_sdc.enabled()) {
       _sdc.write(reg, value);
       if (pair)
@@ -322,6 +315,8 @@ DISK_FUNC void CoCoDisk::write(uint16_t addr, uint8_t value)
       _fromRom = false;
       return;
     }
+    // The chip may have finished something since it was last looked at, and
+    // would refuse a command it still believed itself busy for.
     for (unsigned idx = 0; idx < CATCH_UP_TICKS && _fdc.tick(now); idx++)
       ;
     _fdc.write(reg, value, now);
@@ -362,7 +357,7 @@ DISK_FUNC void CoCoDisk::write(uint16_t addr, uint8_t value)
 }
 
 // RESET clears the real controller's latch and chip, releasing HALT and NMI.
-DISK_FUNC void CoCoDisk::hardReset()
+DISK_FUNC void CoCoDiskController::hardReset()
 {
   _fdc.reset();
   _fdc.select(WD1773::NO_DRIVE, false, false);
@@ -378,7 +373,7 @@ DISK_FUNC void CoCoDisk::hardReset()
 
 // Software reads a reply after leaving Command Mode, from the floppy
 // controller's registers.
-DISK_FUNC void CoCoDisk::leaveCommandMode()
+DISK_FUNC void CoCoDiskController::leaveCommandMode()
 {
   bool replied = _sdc.enabled() && _sdc.replied();
 
@@ -394,7 +389,7 @@ DISK_FUNC void CoCoDisk::leaveCommandMode()
 
 // A reply's last two bytes are read as one 16-bit value. It is let go at the
 // next latch write or status read.
-DISK_FUNC void CoCoDisk::replyAfterRead(uint8_t reg)
+DISK_FUNC void CoCoDiskController::replyAfterRead(uint8_t reg)
 {
   if (reg == WD1773::REG_SECTOR
       && sdcSecondRead(FDC_BASE + WD1773::REG_DATA, _ready[WD1773::REG_DATA]))
@@ -409,7 +404,7 @@ DISK_FUNC void CoCoDisk::replyAfterRead(uint8_t reg)
 
 // Software polls in Command Mode, so the host's answer is looked for on
 // each read.
-DISK_FUNC void CoCoDisk::sdcAfterRead(uint8_t reg)
+DISK_FUNC void CoCoDiskController::sdcAfterRead(uint8_t reg)
 {
   if (reg == CoCoSDC::REG_DATA_A && _sdc.sendsPairs()
       && sdcSecondRead(FDC_BASE + CoCoSDC::REG_DATA_B, _ready[CoCoSDC::REG_DATA_B]))
@@ -423,7 +418,7 @@ DISK_FUNC void CoCoDisk::sdcAfterRead(uint8_t reg)
 // line stays low between them the select detector reports only the first,
 // and the read state machine is still driving its byte: the second is put
 // on the pins in its place.
-DISK_FUNC bool CoCoDisk::sdcSecondRead(uint16_t addr, uint8_t value)
+DISK_FUNC bool CoCoDiskController::sdcSecondRead(uint16_t addr, uint8_t value)
 {
   constexpr unsigned HOLD_LOOP = 4;
   unsigned spins = 0;
@@ -447,7 +442,7 @@ DISK_FUNC bool CoCoDisk::sdcSecondRead(uint16_t addr, uint8_t value)
 }
 
 // Brings the controller fully up to date in one go.
-DISK_FUNC void CoCoDisk::settle()
+DISK_FUNC void CoCoDiskController::settle()
 {
   uint32_t now = time_us_32();
 
@@ -460,7 +455,7 @@ DISK_FUNC void CoCoDisk::settle()
 
 // The same, one step per call. Registers before pins, so that the data is in
 // place before a release of HALT lets the CPU come for it.
-DISK_FUNC void CoCoDisk::piece()
+DISK_FUNC void CoCoDiskController::piece()
 {
   if (_pending & PEND_REFRESH) {
     refresh();
@@ -474,31 +469,4 @@ DISK_FUNC void CoCoDisk::piece()
     _pending = PEND_REFRESH | PEND_PINS;
 }
 
-#else // ! HALT_PIN
-
-class CoCoDisk {
-public:
-  void init() {}
-  inline bool busy() const { return false; }
-  template <typename T> static inline bool isSelected(T) { return false; }
-  inline uint8_t peek(uint16_t) const { return 0; }
-  inline void afterRead(uint16_t) {}
-  inline void write(uint16_t, uint8_t) {}
-  inline void afterRomRead() {}
-  static inline bool romSelected() { return true; }
-  template <typename BusQuiet> inline void run(BusQuiet) {}
-  struct NoProbe {
-    inline unsigned dataWrite(uint8_t) { return 0; }
-  } probe;
-  struct NoLink {
-    static constexpr unsigned MAX_SEND = 1;
-    inline bool active() const { return false; }
-    inline void forget() {}
-    inline unsigned poll(uint32_t, uint8_t *) { return 0; }
-    inline unsigned receive(uint8_t, uint8_t *) { return 0; }
-  } link;
-};
-
-#endif // HALT_PIN
-
-#endif // COCODISK_H
+#endif // COCODISKCONTROLLER_H
