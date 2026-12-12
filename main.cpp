@@ -4,7 +4,7 @@
 #include "RingBuffer.h"
 #include "Mapper.h"
 #include "Subslot.h"
-#include "CoCoDisk.h"
+#include "BoardDiskController.h"
 #include "FujiBusPacket.h"
 #include "fujiDeviceID.h"
 #include "fujiCommandID.h"
@@ -114,9 +114,9 @@ Mapper mapper;
 #ifdef RD_PIN
 Subslot subslot;
 #endif // RD_PIN
-CoCoDisk disk;
+BoardDiskController disk_controller;
 
-#ifdef HALT_PIN
+#ifdef HAS_DISK_CONTROLLER
 // Otherwise the compiler recomputes the value on every pass of a loop.
 #define KEEP_IN_REGISTER(v) __asm__ volatile("" : "+r" (v))
 
@@ -129,11 +129,11 @@ static void __noinline __time_critical_func(disk_service)(void)
 
   KEEP_IN_REGISTER(fstat);
   KEEP_IN_REGISTER(empty);
-  disk.run([=] { return *fstat & empty; });
+  disk_controller.run([=] { return *fstat & empty; });
   return;
 }
 
-#define disk_run() do { if (disk.busy()) disk_service(); } while (0)
+#define disk_run() do { if (disk_controller.busy()) disk_service(); } while (0)
 
 #define BUS_READ (1u << RW_PIN)
 
@@ -148,10 +148,8 @@ static bool __noinline __time_critical_func(serial_read)(uint32_t event, io_wo_3
     *txf = (sio_hw->fifo_st & SIO_FIFO_ST_VLD_BITS ? IO_FLAG_AVAIL : 0x00)
       | (user_rom.isClosed() ? IO_FLAG_USERROM_READY : 0x00)
       | NOTIFY_STATUS;
-#ifdef HALT_PIN
   else if (event == (BUS_READ | SDCProbe::FLASH_CONTROL))
-    *txf = disk.probe.controlRead();
-#endif
+    *txf = disk_controller.probe.controlRead();
   else
     return false;
   return true;
@@ -179,7 +177,7 @@ static void __noinline __not_in_flash_func(cart_remap)(BusSignals bus)
 
 #ifdef BOARD_coco_proto_260402
 // Power-on-like Program Pak boot: on user-ROM enable we point rom_ptr at the
-// .CCC (so $C000 != "DK" and the reset routine can't reload HDB-DOS), pulse
+// .CCC (so $C000 != "DK" and the reset routine can't start the disk ROM), pulse
 // RESET_PIN low for a clean hardware reset, then toggle CART_PIN at ~60Hz like
 // a real Program Pak's CART line so the reset routine autostarts the cartridge.
 volatile bool reset_active = false;          // RESET asserted, pending release
@@ -270,10 +268,7 @@ void setup_pio_irq_logic()
     read_init_setup(&read_setup);
     setup_state_machine(&state_machine[PSM_READ], &read_setup);
   }
-#ifdef HALT_PIN
-  disk.setReadMachine(state_machine[PSM_READ].pio, state_machine[PSM_READ].sm,
-                      read_offset_check_fifo, read_offset_wait_deselected);
-#endif
+  disk_controller.setReadMachine(state_machine[PSM_READ].pio, state_machine[PSM_READ].sm);
 
 #ifdef BOARD_coco_proto_260402
   // FIXME - doesn't belong here
@@ -291,7 +286,7 @@ void setup_pio_irq_logic()
   gpio_set_dir(RESET_PIN, GPIO_IN);
 #endif
 
-  disk.init();
+  disk_controller.init();
 
 #if USE_IRQ
   pio_set_irq0_source_enabled(pio0, pis_interrupt0, true);
@@ -312,7 +307,7 @@ void __time_critical_func(romulan)(void)
 
   setup_pio_irq_logic();
 
-#ifdef HALT_PIN
+#ifdef HAS_DISK_CONTROLLER
   // One bus event, out of line so that the loop below keeps its registers.
   auto event = [&](BusSignals bus) EVENT_FUNC -> void {
 #else
@@ -362,8 +357,8 @@ void __time_critical_func(romulan)(void)
       NEXT_EVENT;
     }
     // The bus loop answers the controller's reads.
-    if (CoCoDisk::isSelected(bus) && Mapper::isWrite(bus))
-      disk.write(bus.addr, bus.data);
+    if (disk_controller.isSelected(bus) && Mapper::isWrite(bus))
+      disk_controller.write(bus.addr, bus.data);
     // A ROM must not drive the bus while the CPU is writing.
     if (Mapper::isWrite(bus) && !(IO_BASE <= bus.addr && bus.addr < IO_TOP)) {
       last_bus_state = bus.combined;
@@ -372,7 +367,6 @@ void __time_critical_func(romulan)(void)
     }
 #endif
 
-    // FIXME - only check IO_BASE if rom_ptr == ROM
     if (!user_rom.isActive() && IO_BASE <= bus.addr && bus.addr < IO_TOP) {
       unsigned io_reg = (bus.addr - IO_BASE) & 0x3;
 #ifdef RW_PIN
@@ -393,7 +387,7 @@ void __time_critical_func(romulan)(void)
         break;
       case IO_PUTC: // Write byte
         sio_hw->fifo_wr = bus.combined;
-        for (unsigned count = disk.probe.dataWrite(bus.data); count; count--)
+        for (unsigned count = disk_controller.probe.dataWrite(bus.data); count; count--)
           sio_hw->fifo_wr = 0;
         break;
 
@@ -446,7 +440,7 @@ void __time_critical_func(romulan)(void)
       mapper.remap(bus);
     }
 #endif
-    else if (mapper.isMapped(bus, user_rom) && CoCoDisk::romSelected()) {
+    else if (mapper.isMapped(bus, user_rom) && disk_controller.romSelected()) {
       unsigned rom_offset;
 
 
@@ -460,12 +454,12 @@ void __time_critical_func(romulan)(void)
       bus.data = rom_ptr[rom_offset];
       pio_put_fifo(PSM_READ, bus.data);
 #endif // RD_PIN
-      disk.afterRomRead();
+      disk_controller.afterRomRead();
     }
 
     last_bus_state = bus.combined;
     disk_run();
-#ifdef HALT_PIN
+#ifdef HAS_DISK_CONTROLLER
   };
 
   // Register and disk ROM reads are answered here: at 1.78MHz a register
@@ -497,17 +491,17 @@ void __time_critical_func(romulan)(void)
       }
     }
     else {
-      if (CoCoDisk::isRegisterRead(bus)) {
-        *txf = disk.peek(bus.addr);
-        disk.afterRead(bus.addr);
+      if (disk_controller.isRegisterRead(bus)) {
+        *txf = disk_controller.peek(bus.addr);
+        disk_controller.afterRead(bus.addr);
         disk_run();
         continue;
       }
       if (!Mapper::isWrite(bus)
           && (uint16_t) (bus.addr - BUS_ROM_BASE) < BUS_ROM_TOP - BUS_ROM_BASE
-          && CoCoDisk::romSelected()) {
+          && disk_controller.romSelected()) {
         *txf = rom[bus.addr];
-        disk.afterRomRead();
+        disk_controller.afterRomRead();
         disk_run();
         continue;
       }
@@ -715,7 +709,7 @@ int main()
   uint32_t last_cc_seen = 0, last_ring_sent = 0, now, loop_begin;
   bool our_command = false, serial_ready = false;
   ByteBuffer command_buf;
-  uint8_t link_out[disk.link.MAX_SEND];
+  uint8_t link_out[disk_controller.link.MAX_SEND];
   uint32_t last_dw_seen = 0;
 
 
@@ -798,9 +792,9 @@ int main()
 
     // The link shares the wire with the CoCo's own DriveWire traffic, and
     // the host handles one request at a time: wait for that traffic to stop.
-    if (disk.link.active()
+    if (disk_controller.link.active()
         || (ring_tx.isEmpty() && now - last_dw_seen >= DW_IDLE_MS))
-      link_send(link_out, disk.link.poll(now, link_out));
+      link_send(link_out, disk_controller.link.poll(now, link_out));
 
     check_tx();
 
@@ -832,8 +826,8 @@ int main()
         unsigned char rc;
         tud_cdc_read(&rc, 1);
         input = rc;
-        if (disk.link.active())
-          link_send(link_out, disk.link.receive(rc, link_out));
+        if (disk_controller.link.active())
+          link_send(link_out, disk_controller.link.receive(rc, link_out));
         else if (!command_buf.size() && input != SLIP_END) {
           ring_rx.put(input);
           last_dw_seen = now;
@@ -882,9 +876,9 @@ int main()
       }
     }
 
-    if (serial_ready && !ring_tx.isEmpty() && !disk.link.active()) {
+    if (serial_ready && !ring_tx.isEmpty() && !disk_controller.link.active()) {
       last_dw_seen = now;
-      disk.link.forget();
+      disk_controller.link.forget();
       tx_drain();
     }
   }
