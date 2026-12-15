@@ -149,7 +149,6 @@ FDC_FUNC void WD1773::startCommand(uint8_t value, uint32_t now)
 
   _typeI = false;
   _flags = 0;
-  _idOnly = false;
 
   if (!ready()) {
     finish(0);
@@ -170,17 +169,12 @@ FDC_FUNC void WD1773::startCommand(uint8_t value, uint32_t now)
       _deadline = _searchStart + ID_TO_DATA_US;
       return;
     }
-    _state = State::FETCH;
-    _deadline = now + settle;
-    _searchStart = _deadline;
+    fetch(SectorPort::SECTOR, now, settle);
     return;
   }
 
   if ((value & CMD_GROUP) == CMD_READ_ADDRESS) {
-    _idOnly = true;
-    _state = State::FETCH;
-    _deadline = now + settle;
-    _searchStart = _deadline;
+    fetch(SectorPort::ADDRESS, now, settle);
     return;
   }
 
@@ -190,8 +184,15 @@ FDC_FUNC void WD1773::startCommand(uint8_t value, uint32_t now)
     return;
   }
 
-  // Read Track is not implemented.
-  finishAfter(ST_RNF, now, settle + SEARCH_TIMEOUT_US);
+  fetch(SectorPort::TRACK, now, settle);
+}
+
+FDC_FUNC void WD1773::fetch(SectorPort::Kind kind, uint32_t now, uint32_t settle)
+{
+  _kind = kind;
+  _state = State::FETCH;
+  _deadline = now + settle;
+  _searchStart = _deadline;
 }
 
 FDC_FUNC void WD1773::step()
@@ -205,34 +206,6 @@ FDC_FUNC void WD1773::step()
   else if (_head[_drive] > 0)
     _head[_drive]--;
   _driveDirty = true;
-}
-
-// Read Address: the ID field that would pass under the head next. Sector 1
-// of the track has been fetched first, to prove that the track exists.
-FDC_FUNC void WD1773::loadId(uint32_t now)
-{
-  static constexpr uint32_t SECTOR_US = REVOLUTION_US / SectorPort::SECTORS_PER_TRACK;
-  // CRC of the three sync bytes and the ID address mark.
-  static constexpr uint16_t ID_CRC_START = 0xB230;
-  static constexpr uint16_t CRC_POLYNOMIAL = 0x1021, CRC_TOP_BIT = 0x8000;
-  static constexpr uint8_t SIZE_CODE_256 = 1;
-  static constexpr unsigned CRC_SIZE = 2;
-  uint16_t crc = ID_CRC_START;
-  uint8_t *field = _port.data;
-
-  field[0] = _head[_drive];
-  field[1] = _side;
-  field[2] = (now % REVOLUTION_US) / SECTOR_US + 1;
-  field[3] = SIZE_CODE_256;
-  for (unsigned idx = 0; idx < ID_SIZE - CRC_SIZE; idx++) {
-    crc ^= field[idx] << 8;
-    for (unsigned bit = 0; bit < 8; bit++)
-      crc = (crc & CRC_TOP_BIT) ? (crc << 1) ^ CRC_POLYNOMIAL : crc << 1;
-  }
-  field[4] = crc >> 8;
-  field[5] = crc;
-  _sector = field[0];
-  _length = ID_SIZE;
 }
 
 FDC_FUNC void WD1773::finish(uint8_t statusFlags)
@@ -292,17 +265,20 @@ FDC_FUNC void WD1773::advance(uint32_t now)
     if (_port.state == SectorPort::REQUESTED)
       return;
     _port.state = SectorPort::IDLE;
-    if (!ready() || (!_idOnly && _head[_drive] != _track)) {
+    if (!ready()) {
       finishAfter(ST_RNF, _searchStart, SEARCH_TIMEOUT_US);
       return;
     }
     _port.write = false;
     _port.raw = false;
     _port.measure = false;
+    _port.kind = _kind;
     _port.drive = _drive;
-    _port.track = _idOnly ? _head[_drive] : _track;
+    _port.track = _head[_drive];
     _port.side = _side;
-    _port.sector = _idOnly ? 1 : _sector;
+    _port.sector = _sector;
+    _port.idTrack = _track;
+    _port.position = (now % REVOLUTION_US) / BYTE_US;
     _port.state = SectorPort::REQUESTED;
     _state = State::FETCH_WAIT;
     return;
@@ -314,15 +290,20 @@ FDC_FUNC void WD1773::advance(uint32_t now)
     if (answer == SectorPort::READY) {
       _port.state = SectorPort::IDLE;
       _index = 0;
-      _length = SectorPort::SECTOR_SIZE;
-      if (_idOnly)
-        loadId(now);
+      _reply = _port.reply;
+      _length = _port.length;
+      _replyStatus = _port.status;
+      // Read Address leaves the ID's track in the sector register.
+      if (_kind == SectorPort::ADDRESS)
+        _sector = _reply[0];
       _state = State::READ_BYTE;
-      _deadline = now + ID_TO_DATA_US;
+      // Read Track starts at the index pulse.
+      _deadline = now + (_kind == SectorPort::TRACK
+                         ? REVOLUTION_US - now % REVOLUTION_US : ID_TO_DATA_US);
     }
     else if (answer != SectorPort::REQUESTED) {
       _port.state = SectorPort::IDLE;
-      finishAfter(ST_RNF, _searchStart, SEARCH_TIMEOUT_US);
+      finishAfter(ST_RNF | _port.status, _searchStart, SEARCH_TIMEOUT_US);
     }
     else if (now - _searchStart >= HOST_TIMEOUT_US)
       finish(ST_RNF);
@@ -332,7 +313,7 @@ FDC_FUNC void WD1773::advance(uint32_t now)
   case State::READ_BYTE:
     if (_drqFlag)
       _flags |= ST_LOST_DATA;
-    _data = _port.data[_index++];
+    _data = _reply[_index++];
     _drqFlag = true;
     if (_index < _length)
       _deadline = now + BYTE_US;
@@ -343,13 +324,13 @@ FDC_FUNC void WD1773::advance(uint32_t now)
     return;
 
   case State::READ_END:
-    if (!_idOnly && (_command & CMD_MULTIPLE)) {
+    if (_kind == SectorPort::SECTOR && !_replyStatus && (_command & CMD_MULTIPLE)) {
       _sector++;
       _state = State::FETCH;
       _searchStart = now;
     }
     else
-      finish(0);
+      finish(_replyStatus);
     return;
 
   case State::WRITE_START:
@@ -386,10 +367,12 @@ FDC_FUNC void WD1773::advance(uint32_t now)
     _port.write = true;
     _port.raw = false;
     _port.measure = false;
+    _port.kind = SectorPort::SECTOR;
     _port.drive = _drive;
-    _port.track = _track;
+    _port.track = _head[_drive];
     _port.side = _side;
     _port.sector = _sector;
+    _port.idTrack = _track;
     _port.state = SectorPort::REQUESTED;
     _state = State::WRITE_WAIT;
     _searchStart = now;

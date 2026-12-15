@@ -31,7 +31,17 @@ struct Bench {
     return (uint8_t) (lsn * 13 + idx * 3 + 1);
   }
 
+  // An image given byte by byte, served as the host does: whole sectors only.
+  std::vector<uint8_t> image;
+
+  void serve(const std::vector<uint8_t> &bytes) {
+    image = bytes;
+    sectors = bytes.size() / SectorPort::SECTOR_SIZE;
+  }
+
   uint8_t content(uint32_t lsn, unsigned idx) const {
+    if (!image.empty())
+      return image[lsn * SectorPort::SECTOR_SIZE + idx];
     if (os9 && lsn == 0) {
       if (idx < 3)
         return sectors >> (8 * (2 - idx));
@@ -45,12 +55,19 @@ struct Bench {
     return pattern(lsn, idx);
   }
 
-  void request(uint8_t drive, uint8_t track, uint8_t side, uint8_t sector, bool write = false) {
+  void request(uint8_t drive, uint8_t track, uint8_t side, uint8_t sector, bool write = false,
+               SectorPort::Kind kind = SectorPort::SECTOR, uint8_t idTrack = 0xFF,
+               uint16_t position = 0) {
+    port.raw = false;
+    port.measure = false;
     port.write = write;
+    port.kind = kind;
     port.drive = drive;
     port.track = track;
     port.side = side;
     port.sector = sector;
+    port.idTrack = idTrack == 0xFF ? track : idTrack;
+    port.position = position;
     port.state = SectorPort::REQUESTED;
   }
 
@@ -498,6 +515,256 @@ static void testMeasure()
   CHECK(idle.measure(0) == SectorPort::READY && idle.reads.size() > reads);
 }
 
+// Read Address on a plain image: a made-up ID for the sector passing the head.
+static void testMadeUpId()
+{
+  Bench bench;
+
+  bench.request(0, 9, 0, 0, false, SectorPort::ADDRESS, 30, 3125);
+  CHECK(bench.finish() == SectorPort::READY);
+  CHECK(bench.reads.back() == 9 * 18);
+  CHECK(bench.port.length == DMKTrack::ID_SIZE);
+  const uint8_t *id = bench.port.reply;
+  CHECK(id[0] == 9 && id[1] == 0 && id[2] == 10 && id[3] == 1);
+  uint16_t crc = crc16(CRC16_AFTER_SYNC, 0xFE);
+  for (unsigned idx = 0; idx < DMKTrack::ID_SIZE; idx++)
+    crc = crc16(crc, id[idx]);
+  CHECK(crc == 0);
+
+  bench.request(0, 9, 0, 0, false, SectorPort::ADDRESS, 9, 6249);
+  CHECK(bench.finish() == SectorPort::READY && bench.port.reply[2] == 18);
+
+  // No Read Track, and no ID whose track differs from the head's.
+  size_t reads = bench.reads.size();
+  bench.request(0, 9, 0, 1, false, SectorPort::TRACK);
+  CHECK(bench.finish() == SectorPort::FAILED);
+  bench.request(0, 9, 0, 1, false, SectorPort::SECTOR, 8);
+  CHECK(bench.finish() == SectorPort::FAILED);
+  CHECK(bench.reads.size() == reads);
+}
+
+// Builds a DMK image of double-density tracks.
+struct DMKImage {
+  static constexpr uint16_t TRACK_SIZE = 0x1900;
+
+  struct Sector {
+    uint8_t track, side, sector, sizeCode;
+    uint8_t seed;
+    bool badId = false, badData = false, deleted = false;
+  };
+
+  std::vector<uint8_t> bytes;
+  uint8_t sides;
+
+  DMKImage(uint8_t tracks, uint8_t sides) : bytes(DMKTrack::HEADER_SIZE), sides(sides) {
+    bytes[1] = tracks;
+    bytes[2] = TRACK_SIZE & 0xFF;
+    bytes[3] = TRACK_SIZE >> 8;
+    bytes[4] = sides == 1 ? 0x10 : 0;
+  }
+
+  static uint8_t fill(unsigned idx) { return (uint8_t) (idx * 7 + 0x4E); }
+
+  void put(std::vector<uint8_t> &track, unsigned &at, uint8_t value, unsigned count = 1) {
+    while (count--)
+      track[at++] = value;
+  }
+
+  void addTrack(const std::vector<Sector> &sectors) {
+    std::vector<uint8_t> track(TRACK_SIZE);
+    unsigned at = DMKTrack::TABLE_SIZE;
+
+    for (unsigned idx = at; idx < TRACK_SIZE; idx++)
+      track[idx] = fill(idx);
+    at += 60;
+    for (unsigned num = 0; num < sectors.size(); num++) {
+      const Sector &sec = sectors[num];
+      put(track, at, 0, 12);
+      put(track, at, 0xA1, 3);
+      unsigned id = at;
+      track[2 * num] = id & 0xFF;
+      track[2 * num + 1] = 0x80 | id >> 8;
+      put(track, at, 0xFE);
+      for (uint8_t field : { sec.track, sec.side, sec.sector, sec.sizeCode })
+        put(track, at, field);
+      uint16_t crc = CRC16_AFTER_SYNC;
+      for (unsigned idx = id; idx < at; idx++)
+        crc = crc16(crc, track[idx]);
+      crc ^= sec.badId;
+      put(track, at, crc >> 8);
+      put(track, at, crc);
+      put(track, at, 0x4E, 22);
+      put(track, at, 0, 12);
+      put(track, at, 0xA1, 3);
+      unsigned mark = at;
+      put(track, at, sec.deleted ? 0xF8 : 0xFB);
+      for (unsigned idx = 0; idx < (128u << sec.sizeCode); idx++)
+        put(track, at, (uint8_t) (sec.seed + idx));
+      crc = CRC16_AFTER_SYNC;
+      for (unsigned idx = mark; idx < at; idx++)
+        crc = crc16(crc, track[idx]);
+      crc ^= sec.badData;
+      put(track, at, crc >> 8);
+      put(track, at, crc);
+      put(track, at, 0x4E, 24);
+    }
+    bytes.insert(bytes.end(), track.begin(), track.end());
+  }
+
+  static uint32_t firstSector(unsigned index) {
+    return (DMKTrack::HEADER_SIZE + index * TRACK_SIZE) / SectorPort::SECTOR_SIZE;
+  }
+};
+
+static bool holdsSeed(const SectorPort &port, uint8_t seed, unsigned length)
+{
+  if (port.length != length)
+    return false;
+  for (unsigned idx = 0; idx < length; idx++)
+    if (port.reply[idx] != (uint8_t) (seed + idx))
+      return false;
+  return true;
+}
+
+static void testDMK()
+{
+  DMKImage dmk(3, 1);
+  dmk.addTrack({});
+  // Medieval Madness and Caladuril 2 style: IDs that name another track.
+  dmk.addTrack({
+    { 0, 0, 10, 3, 0x10 },
+    { 0, 0, 20, 3, 0x20, false, false, true },
+    { 35, 0, 4, 1, 0x30, false, true },
+    { 1, 0, 5, 1, 0x40, true },
+  });
+  dmk.addTrack({
+    { 2, 0, 1, 0, 0x50 },
+    { 2, 0, 2, 1, 0x60 },
+    { 2, 0, 2, 1, 0x70 },
+  });
+  Bench bench;
+  bench.serve(dmk.bytes);
+
+  // The whole track is read, then answered from.
+  bench.request(0, 1, 0, 10, false, SectorPort::SECTOR, 0);
+  CHECK(bench.finish() == SectorPort::READY);
+  std::vector<uint32_t> expected { 0 };
+  for (uint32_t lsn = DMKImage::firstSector(1); lsn <= DMKImage::firstSector(2); lsn++)
+    expected.push_back(lsn);
+  CHECK(bench.reads == expected);
+  CHECK(holdsSeed(bench.port, 0x10, 1024) && bench.port.status == 0);
+
+  bench.request(0, 1, 0, 20, false, SectorPort::SECTOR, 0);
+  CHECK(bench.finish() == SectorPort::READY);
+  CHECK(holdsSeed(bench.port, 0x20, 1024));
+  CHECK(bench.port.status == WD1773::ST_RECORD_TYPE);
+
+  bench.request(0, 1, 0, 4, false, SectorPort::SECTOR, 35);
+  CHECK(bench.finish() == SectorPort::READY);
+  CHECK(holdsSeed(bench.port, 0x30, 256) && bench.port.reply == bench.port.data);
+  CHECK(bench.port.status == WD1773::ST_CRC_ERROR);
+
+  // An ID with a CRC error is passed over.
+  bench.request(0, 1, 0, 5, false, SectorPort::SECTOR, 1);
+  CHECK(bench.finish() == SectorPort::FAILED && bench.port.status == WD1773::ST_CRC_ERROR);
+  bench.request(0, 1, 0, 10, false, SectorPort::SECTOR, 1);
+  CHECK(bench.finish() == SectorPort::FAILED && bench.port.status == 0);
+  CHECK(bench.reads == expected);
+
+  bench.request(0, 1, 0, 0, false, SectorPort::ADDRESS, 0, 0);
+  CHECK(bench.finish() == SectorPort::READY && bench.port.length == DMKTrack::ID_SIZE);
+  CHECK(bench.port.reply[0] == 0 && bench.port.reply[2] == 10 && bench.port.reply[3] == 3);
+  CHECK(bench.port.status == 0);
+
+  bench.request(0, 1, 0, 1, true);
+  CHECK(bench.finish() == SectorPort::DENIED);
+  CHECK(bench.writes.empty());
+
+  // A track with no sectors still has its bytes for Read Track.
+  bench.request(0, 0, 0, 1, false, SectorPort::TRACK);
+  CHECK(bench.finish() == SectorPort::READY);
+  CHECK(bench.port.length == DMKImage::TRACK_SIZE - DMKTrack::TABLE_SIZE);
+  bool same = true;
+  for (unsigned idx = 0; idx < bench.port.length; idx++)
+    same &= bench.port.reply[idx] == DMKImage::fill(idx + DMKTrack::TABLE_SIZE);
+  CHECK(same);
+  bench.request(0, 0, 0, 1);
+  CHECK(bench.finish() == SectorPort::FAILED);
+
+  // Of two sectors with one ID, the next to pass the head.
+  bench.request(0, 2, 0, 2, false, SectorPort::SECTOR, 2, 0);
+  CHECK(bench.finish() == SectorPort::READY && holdsSeed(bench.port, 0x60, 256));
+  bench.request(0, 2, 0, 2, false, SectorPort::SECTOR, 2, 400);
+  CHECK(bench.finish() == SectorPort::READY && holdsSeed(bench.port, 0x70, 256));
+  bench.request(0, 2, 0, 2, false, SectorPort::SECTOR, 2, 900);
+  CHECK(bench.finish() == SectorPort::READY && holdsSeed(bench.port, 0x60, 256));
+  bench.request(0, 2, 0, 1, false, SectorPort::SECTOR, 2, 900);
+  CHECK(bench.finish() == SectorPort::READY && holdsSeed(bench.port, 0x50, 128));
+
+  // The host serves whole sectors only, so the image's last bytes read as 0.
+  bench.request(0, 2, 0, 1, false, SectorPort::TRACK);
+  CHECK(bench.finish() == SectorPort::READY);
+  unsigned tail = dmk.bytes.size() % SectorPort::SECTOR_SIZE;
+  CHECK(tail > 0 && bench.port.reply[bench.port.length - tail - 1] != 0);
+  for (unsigned idx = bench.port.length - tail; idx < bench.port.length; idx++)
+    CHECK(bench.port.reply[idx] == 0);
+
+  bench.request(0, 3, 0, 1);
+  CHECK(bench.finish() == SectorPort::FAILED);
+
+  // Recognized afresh once the drive has gone unused.
+  bench.now += SectorLink::GEOMETRY_MS;
+  bench.reads.clear();
+  bench.request(0, 2, 0, 1, false, SectorPort::SECTOR, 2);
+  CHECK(bench.finish() == SectorPort::READY);
+  CHECK(bench.reads.size() > 1 && bench.reads[0] == 0);
+}
+
+// After Force Interrupt, Command Mode can ask for a sector mid track load.
+static void testDMKLoadAbandoned()
+{
+  DMKImage dmk(3, 1);
+  dmk.addTrack({});
+  dmk.addTrack({ { 1, 0, 1, 1, 0x11 } });
+  dmk.addTrack({ { 2, 0, 1, 1, 0x22 } });
+  Bench bench;
+  bench.serve(dmk.bytes);
+
+  bench.request(0, 1, 0, 1);
+  CHECK(bench.finish() == SectorPort::READY);
+  bench.request(0, 2, 0, 1);
+  for (unsigned idx = 0; idx < 2; idx++)
+    bench.answer(bench.link.poll(bench.now, bench.out));
+  CHECK(bench.port.state == SectorPort::REQUESTED);
+
+  bench.reads.clear();
+  CHECK(bench.raw(0, 5) == SectorPort::READY && bench.holds(5));
+  CHECK(bench.reads == (std::vector<uint32_t> { 5 }));
+
+  bench.reads.clear();
+  bench.request(0, 2, 0, 1);
+  CHECK(bench.finish() == SectorPort::READY && holdsSeed(bench.port, 0x22, 256));
+  CHECK(!bench.reads.empty() && bench.reads[0] == DMKImage::firstSector(2));
+}
+
+static void testDMKSides()
+{
+  DMKImage dmk(2, 2);
+  for (uint8_t track = 0; track < 2; track++)
+    for (uint8_t side = 0; side < 2; side++)
+      dmk.addTrack({ { track, side, 1, 1, (uint8_t) (track * 2 + side) } });
+  Bench bench;
+  bench.serve(dmk.bytes);
+
+  bench.request(0, 1, 1, 1);
+  CHECK(bench.finish() == SectorPort::READY && holdsSeed(bench.port, 3, 256));
+  CHECK(bench.reads[1] == DMKImage::firstSector(3));
+  bench.request(0, 1, 0, 1);
+  CHECK(bench.finish() == SectorPort::READY && holdsSeed(bench.port, 2, 256));
+  bench.request(0, 0, 2, 1);
+  CHECK(bench.finish() == SectorPort::FAILED);
+}
+
 int main()
 {
   testRead();
@@ -512,6 +779,10 @@ int main()
   testNoDisk();
   testBadAddress();
   testTimeout();
+  testMadeUpId();
+  testDMK();
+  testDMKLoadAbandoned();
+  testDMKSides();
 
   if (failures) {
     printf("%d check(s) failed\n", failures);

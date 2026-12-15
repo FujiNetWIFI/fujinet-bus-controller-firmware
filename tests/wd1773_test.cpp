@@ -20,6 +20,14 @@ struct Bench {
   unsigned requests = 0, writes = 0;
   uint8_t written[SectorPort::SECTOR_SIZE] {};
   uint8_t writtenTrack = 0xFF, writtenSector = 0xFF, readSide = 0xFF;
+  // What the image answers Read Address and Read Track with.
+  uint8_t ident[6] { 9, 0, 7, 1, 0x12, 0x34 };
+  uint8_t trackBytes[100];
+  bool hasTracks = false;
+  // Long sectors that match any track register, with these status bits.
+  bool longSectors = false;
+  uint8_t sectorStatus = 0;
+  uint8_t longSector[1024];
 
   explicit Bench(bool writeProtected = true) {
     fdc.setDiskPresent(0, true, writeProtected);
@@ -35,8 +43,32 @@ struct Bench {
     if (port.state != SectorPort::REQUESTED || !serve)
       return;
     requests++;
-    if (port.drive != 0 || port.track > 34 || port.sector < 1 || port.sector > 18) {
+    port.status = 0;
+    if (port.kind == SectorPort::TRACK) {
+      port.reply = trackBytes;
+      port.length = sizeof(trackBytes);
+      port.state = hasTracks ? SectorPort::READY : SectorPort::FAILED;
+      return;
+    }
+    if (port.kind == SectorPort::SECTOR && longSectors && !port.write) {
+      for (unsigned idx = 0; idx < sizeof(longSector); idx++)
+        longSector[idx] = pattern(port.idTrack, port.sector, idx);
+      port.reply = longSector;
+      port.length = sizeof(longSector);
+      port.status = sectorStatus;
+      port.state = SectorPort::READY;
+      return;
+    }
+    uint8_t sector = port.kind == SectorPort::ADDRESS ? 1 : port.sector;
+    if (port.drive != 0 || port.track > 34 || sector < 1 || sector > 18
+        || (port.kind == SectorPort::SECTOR && port.idTrack != port.track)) {
       port.state = SectorPort::FAILED;
+      return;
+    }
+    if (port.kind == SectorPort::ADDRESS) {
+      port.reply = ident;
+      port.length = sizeof(ident);
+      port.state = SectorPort::READY;
       return;
     }
     if (port.write) {
@@ -55,6 +87,8 @@ struct Bench {
     readSide = port.side;
     for (unsigned idx = 0; idx < SectorPort::SECTOR_SIZE; idx++)
       port.data[idx] = pattern(port.track, port.sector, idx);
+    port.reply = port.data;
+    port.length = SectorPort::SECTOR_SIZE;
     port.state = SectorPort::READY;
   }
 
@@ -361,46 +395,96 @@ static void testReadAddress()
 {
   Bench bench;
   bench.seek(9);
-  // The ID comes from under the head, whatever the track register says.
   bench.fdc.write(WD1773::REG_TRACK, 30, bench.now);
-  bool seen[19] {};
+  bench.ident[0] = 12;
+  uint8_t got[sizeof(bench.ident)];
+  unsigned count = 0;
 
-  for (unsigned tries = 0; tries < 40; tries++) {
-    uint8_t ident[WD1773::ID_SIZE];
-    unsigned got = 0;
-
-    bench.command(0xC0);
-    while (got < sizeof(ident) && bench.waitDrq())
-      ident[got++] = bench.fdc.read(WD1773::REG_DATA, bench.now);
-    CHECK(got == sizeof(ident));
-    CHECK(bench.waitIdle(1000));
-    CHECK(bench.fdc.intrq());
-    CHECK(bench.status() == 0);
-    CHECK(ident[0] == 9 && ident[1] == 0 && ident[3] == 1);
-    CHECK(ident[2] >= 1 && ident[2] <= 18);
-    seen[ident[2] <= 18 ? ident[2] : 0] = true;
-    CHECK(bench.fdc.sectorRegister() == 9);
-
-    // Over the sync bytes, the mark, the ID and its own CRC the sum is zero.
-    static const uint8_t lead[] = { 0xA1, 0xA1, 0xA1, 0xFE };
-    uint16_t crc = 0xFFFF;
-    for (unsigned idx = 0; idx < sizeof(lead) + sizeof(ident); idx++) {
-      crc ^= (idx < sizeof(lead) ? lead[idx] : ident[idx - sizeof(lead)]) << 8;
-      for (unsigned bit = 0; bit < 8; bit++)
-        crc = (crc & 0x8000) ? (crc << 1) ^ 0x1021 : crc << 1;
-    }
-    CHECK(crc == 0);
-    bench.run(7919);
-  }
-  unsigned distinct = 0;
-  for (unsigned idx = 1; idx <= 18; idx++)
-    distinct += seen[idx];
-  CHECK(distinct > 9);
+  bench.command(0xC0);
+  while (count < sizeof(got) && bench.waitDrq())
+    got[count++] = bench.fdc.read(WD1773::REG_DATA, bench.now);
+  CHECK(count == sizeof(got));
+  CHECK(bench.port.kind == SectorPort::ADDRESS && bench.port.track == 9);
+  CHECK(bench.waitIdle(1000));
+  CHECK(bench.fdc.intrq());
+  CHECK(bench.status() == 0);
+  for (unsigned idx = 0; idx < count; idx++)
+    CHECK(got[idx] == bench.ident[idx]);
+  // The ID's track goes to the sector register.
+  CHECK(bench.fdc.sectorRegister() == 12);
 
   // A track the image does not have.
   bench.fdc.write(WD1773::REG_TRACK, 9, bench.now);
   bench.seek(40);
   bench.command(0xC0);
+  CHECK(bench.waitIdle());
+  CHECK(bench.status() & WD1773::ST_RNF);
+}
+
+// The image decides whether an ID matches the track register.
+static void testTrackRegisterSent()
+{
+  Bench bench;
+  bench.longSectors = true;
+  bench.seek(2);
+  bench.fdc.write(WD1773::REG_TRACK, 0, bench.now);
+  bench.fdc.write(WD1773::REG_SECTOR, 10, bench.now);
+  bench.command(0x80);
+  CHECK(bench.waitDrq());
+  CHECK(bench.port.track == 2 && bench.port.idTrack == 0 && bench.port.sector == 10);
+  CHECK(bench.port.kind == SectorPort::SECTOR);
+}
+
+static void testLongSector()
+{
+  Bench bench;
+  bench.longSectors = true;
+  bench.seek(1);
+  bench.fdc.write(WD1773::REG_SECTOR, 1, bench.now);
+  bench.command(0x80);
+  unsigned good = 0;
+  for (unsigned idx = 0; idx < sizeof(bench.longSector) && bench.waitDrq(); idx++)
+    good += bench.fdc.read(WD1773::REG_DATA, bench.now) == Bench::pattern(1, 1, idx);
+  CHECK(good == sizeof(bench.longSector));
+  CHECK(bench.waitIdle(1000));
+  CHECK(bench.status() == 0);
+
+  // Status the image reports comes through, and ends a multiple read.
+  bench.sectorStatus = WD1773::ST_CRC_ERROR | WD1773::ST_RECORD_TYPE;
+  bench.requests = 0;
+  bench.command(0x90);
+  for (unsigned idx = 0; idx < sizeof(bench.longSector) && bench.waitDrq(); idx++)
+    bench.fdc.read(WD1773::REG_DATA, bench.now);
+  CHECK(bench.waitIdle(1000));
+  CHECK(bench.status() == (WD1773::ST_CRC_ERROR | WD1773::ST_RECORD_TYPE));
+  CHECK(bench.requests == 1);
+}
+
+static void testReadTrack()
+{
+  Bench bench;
+  bench.hasTracks = true;
+  for (unsigned idx = 0; idx < sizeof(bench.trackBytes); idx++)
+    bench.trackBytes[idx] = (uint8_t) (idx * 11 + 5);
+  bench.now = 3 * WD1773::REVOLUTION_US + 12345;
+  bench.command(0xE4);
+  CHECK(bench.waitDrq(2 * WD1773::REVOLUTION_US));
+  CHECK(bench.port.kind == SectorPort::TRACK);
+  // It starts at the index pulse.
+  CHECK(bench.now % WD1773::REVOLUTION_US < 2 * WD1773::BYTE_US);
+  unsigned good = 0;
+  for (unsigned idx = 0; idx < sizeof(bench.trackBytes); idx++) {
+    if (idx && !bench.waitDrq())
+      break;
+    good += bench.fdc.read(WD1773::REG_DATA, bench.now) == bench.trackBytes[idx];
+  }
+  CHECK(good == sizeof(bench.trackBytes));
+  CHECK(bench.waitIdle(1000));
+  CHECK(bench.status() == 0);
+
+  // An image with no track data to give.
+  bench.hasTracks = false;
+  bench.command(0xE0);
   CHECK(bench.waitIdle());
   CHECK(bench.status() & WD1773::ST_RNF);
 }
@@ -459,6 +543,9 @@ int main()
   testWriteNoData();
   testWriteHostFails();
   testReadAddress();
+  testTrackRegisterSent();
+  testLongSector();
+  testReadTrack();
   testSideSelectedAfterCommand();
 
   if (failures) {
