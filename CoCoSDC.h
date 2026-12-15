@@ -205,7 +205,9 @@ private:
         fail(ST_INVALID);
         return;
       }
+      _port.kind = SectorPort::SECTOR;
       _port.track = track;
+      _port.idTrack = track;
       _port.side = 0;
       _port.sector = lsn % SectorPort::SECTORS_PER_TRACK + 1;
     }

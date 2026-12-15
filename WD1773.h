@@ -3,22 +3,32 @@
 
 #include <cstdint>
 
-// One sector in transit between the controller and whatever holds the disk
+// One request in transit between the controller and whatever holds the disk
 // image. The controller moves IDLE->REQUESTED and any result->IDLE; the
 // servicing side moves REQUESTED->READY, FAILED or DENIED (write-protected).
 // For a write, `data` is filled before the request. A `raw` request names
 // the sector by `lsn` and the image is taken as a plain array of sectors. A
 // `measure` request asks how many sectors the image has, answered in `lsn`.
+//
+// Otherwise `track` is where the head is, and the image decides which ID
+// there matches `idTrack` and `sector`. A read is answered with `length`
+// bytes at `reply`, and status bits for the controller to report.
 struct SectorPort {
   enum State : uint8_t { IDLE, REQUESTED, READY, FAILED, DENIED };
+  enum Kind : uint8_t { SECTOR, ADDRESS, TRACK };
   static constexpr unsigned SECTOR_SIZE = 256;
   static constexpr unsigned SECTORS_PER_TRACK = 18;
 
   volatile State state = IDLE;
   bool write = false, raw = false, measure = false;
-  uint8_t drive = 0, track = 0, side = 0, sector = 0;
+  Kind kind = SECTOR;
+  uint8_t drive = 0, track = 0, side = 0, sector = 0, idTrack = 0;
+  uint16_t position = 0;       // bytes since the index pulse
   uint32_t lsn = 0;
   uint8_t data[SECTOR_SIZE];
+  const uint8_t *reply = data;
+  uint16_t length = 0;
+  uint8_t status = 0;
 };
 
 // Sector-level WD1773. No hardware access: time comes in as microseconds.
@@ -36,6 +46,7 @@ public:
     ST_RNF           = 0x10,   // types II, III
     ST_SEEK_ERROR    = 0x10,   // type I
     ST_WRITE_FAULT   = 0x20,   // types II, III
+    ST_RECORD_TYPE   = 0x20,   // read sector: a deleted data mark
     ST_WRITE_PROTECT = 0x40,
     ST_NOT_READY     = 0x80,
   };
@@ -57,7 +68,6 @@ public:
   static constexpr uint32_t INDEX_PULSE_US = 4000;
   static constexpr uint32_t SEARCH_TIMEOUT_US = 5 * REVOLUTION_US;
   static constexpr uint32_t HOST_TIMEOUT_US = 4000000;
-  static constexpr unsigned ID_SIZE = 6;
 
   explicit WD1773(SectorPort &port) : _port(port) {}
 
@@ -145,7 +155,10 @@ private:
   int _direction = 1;
   uint8_t _stepMs = 6;
   unsigned _index = 0, _length = 0;
-  bool _firstSector = true, _idOnly = false;
+  const uint8_t *_reply = nullptr;
+  uint8_t _replyStatus = 0;
+  SectorPort::Kind _kind = SectorPort::SECTOR;
+  bool _firstSector = true;
 
   int _drive = NO_DRIVE;
   bool _side = false, _motor = false;
@@ -174,7 +187,7 @@ private:
   void startCommand(uint8_t value, uint32_t now);
   void advance(uint32_t now);
   void step();
-  void loadId(uint32_t now);
+  void fetch(SectorPort::Kind kind, uint32_t now, uint32_t settle);
   void finishAfter(uint8_t statusFlags, uint32_t now, uint32_t delay);
   void finish(uint8_t statusFlags);
 };
