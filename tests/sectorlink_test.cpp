@@ -515,7 +515,7 @@ static void testMeasure()
   CHECK(idle.measure(0) == SectorPort::READY && idle.reads.size() > reads);
 }
 
-// Read Address on a plain image: a made-up ID for the sector passing the head.
+// Read Address on a plain image: each made-up ID is the sector after the last.
 static void testMadeUpId()
 {
   Bench bench;
@@ -525,14 +525,20 @@ static void testMadeUpId()
   CHECK(bench.reads.back() == 9 * 18);
   CHECK(bench.port.length == DMKTrack::ID_SIZE);
   const uint8_t *id = bench.port.reply;
-  CHECK(id[0] == 9 && id[1] == 0 && id[2] == 10 && id[3] == 1);
+  CHECK(id[0] == 9 && id[1] == 0 && id[2] == 1 && id[3] == 1);
   uint16_t crc = crc16(CRC16_AFTER_SYNC, 0xFE);
   for (unsigned idx = 0; idx < DMKTrack::ID_SIZE; idx++)
     crc = crc16(crc, id[idx]);
   CHECK(crc == 0);
 
+  for (uint8_t sector = 2; sector <= 18; sector++) {
+    bench.request(0, 9, 0, 0, false, SectorPort::ADDRESS, 9, 3125);
+    CHECK(bench.finish() == SectorPort::READY && bench.port.reply[2] == sector);
+  }
   bench.request(0, 9, 0, 0, false, SectorPort::ADDRESS, 9, 6249);
-  CHECK(bench.finish() == SectorPort::READY && bench.port.reply[2] == 18);
+  CHECK(bench.finish() == SectorPort::READY && bench.port.reply[2] == 1);
+  bench.request(1, 9, 0, 0, false, SectorPort::ADDRESS, 9, 0);
+  CHECK(bench.finish() == SectorPort::READY && bench.port.reply[2] == 1);
 
   // No Read Track, and no ID whose track differs from the head's.
   size_t reads = bench.reads.size();

@@ -279,6 +279,7 @@ private:
   static constexpr uint8_t NO_DRIVE = 0xFF;
   static constexpr uint8_t ID_MARK = 0xFE;
   DMKTrack::Geometry _dmk[DRIVES];   // size 0: not a DMK
+  uint8_t _lastId[DRIVES] {};       // sector of the last made-up ID
   // The track held in _track, by drive and by its place in the image.
   uint8_t _trackDrive = NO_DRIVE, _loadDrive = 0;
   uint16_t _trackIndex = 0, _loadIndex = 0;
@@ -382,17 +383,17 @@ private:
     _port.state = found ? SectorPort::READY : SectorPort::FAILED;
   }
 
-  // The ID under the head, for an image that has none: sector numbers pass
-  // in order over one revolution.
+  // An ID for an image that has none: the sector after the last one, as
+  // back-to-back Read Address commands see. Karateka learns the interleave so.
   void makeId() {
-    static constexpr unsigned TRACK_BYTES = WD1773::REVOLUTION_US / WD1773::BYTE_US;
     static constexpr uint8_t SIZE_CODE_256 = 1;
     uint8_t *field = _port.data;
     uint16_t crc = crc16(CRC16_AFTER_SYNC, ID_MARK);
 
     field[0] = _port.track;
     field[1] = _port.side;
-    field[2] = _port.position * SECTORS_PER_TRACK / TRACK_BYTES + 1;
+    field[2] = _lastId[_port.drive] % SECTORS_PER_TRACK + 1;
+    _lastId[_port.drive] = field[2];
     field[3] = SIZE_CODE_256;
     for (unsigned idx = 0; idx < DMKTrack::ID_SIZE - 2; idx++)
       crc = crc16(crc, field[idx]);
