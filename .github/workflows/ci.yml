@@ -89,3 +89,71 @@ jobs:
           name: fujiversal_${{ matrix.board }}
           path: build/${{ matrix.board }}/fujiversal_${{ matrix.board }}.uf2
           if-no-files-found: error
+
+  # Opens, or updates, the fujinet-firmware PR that moves its pin to main's newest commit.
+  firmware-pr:
+    name: Firmware pin PR
+    needs: [tests, build]
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main'
+      && github.repository == 'FujiNetWIFI/fujinet-bus-controller-firmware'
+    runs-on: ubuntu-latest
+
+    env:
+      REPO: FujiNetWIFI/fujinet-firmware
+      BRANCH: fujiversal-pin
+      PIN: pico/fujiversal
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/create-github-app-token@v2
+        id: app
+        with:
+          app-id: ${{ secrets.FIRMWARE_APP_ID }}
+          private-key: ${{ secrets.FIRMWARE_APP_KEY }}
+          owner: FujiNetWIFI
+          repositories: fujinet-firmware
+
+      - name: Open or update the firmware PR
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          BOT: ${{ steps.app.outputs.app-slug }}[bot]
+        run: |
+          # Runs can finish out of order.
+          tip=$(git ls-remote origin refs/heads/main | cut -f1)
+          if [ "$tip" != "$GITHUB_SHA" ]; then
+            echo "main has moved on to $tip"
+            exit 0
+          fi
+
+          git clone -q --depth 1 --filter=blob:none --no-checkout --branch master \
+            "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" fw
+          old=$(git -C fw rev-parse "HEAD:$PIN")
+          if [ "$old" = "$GITHUB_SHA" ]; then
+            echo "already pinned to $old"
+            exit 0
+          fi
+
+          title="[pico] Update fujiversal to $(git rev-parse --short HEAD)"
+          git -C fw read-tree HEAD
+          git -C fw update-index --cacheinfo "160000,$GITHUB_SHA,$PIN"
+          git -C fw -c user.name="$BOT" \
+            -c user.email="347466050+$BOT@users.noreply.github.com" \
+            commit -q -m "$title"
+          git -C fw push -q --force origin "HEAD:refs/heads/$BRANCH"
+
+          commits=$(git log --format="- ${GITHUB_REPOSITORY}@%h %s" "$old..HEAD" |
+            sed "s|(#\([0-9]*\))|(${GITHUB_REPOSITORY}#\1)|g")
+          body=$(printf 'Moves `%s` from %s to %s.\n\n%s\n' "$PIN" \
+            "${GITHUB_REPOSITORY}@$old" "${GITHUB_REPOSITORY}@$GITHUB_SHA" "$commits")
+
+          open=$(gh api "repos/$REPO/pulls?head=${REPO%%/*}:$BRANCH&state=open" --jq '.[0].number // empty')
+          if [ -n "$open" ]; then
+            gh api -X PATCH "repos/$REPO/pulls/$open" -f title="$title" -f body="$body" --jq .html_url
+          else
+            gh api "repos/$REPO/pulls" -f head="$BRANCH" -f base=master \
+              -f title="$title" -f body="$body" --jq .html_url
+          fi
