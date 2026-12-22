@@ -343,6 +343,7 @@ FDC_FUNC void WD1773::advance(uint32_t now)
       return;
     }
     _index = 0;
+    _writePosition = (now % REVOLUTION_US) / BYTE_US;
     _drqFlag = true;
     _state = State::WRITE_BYTE;
     _deadline = now + FIRST_WRITE_BYTE_US;
@@ -373,6 +374,7 @@ FDC_FUNC void WD1773::advance(uint32_t now)
     _port.side = _side;
     _port.sector = _sector;
     _port.idTrack = _track;
+    _port.position = _writePosition;
     _port.state = SectorPort::REQUESTED;
     _state = State::WRITE_WAIT;
     _searchStart = now;

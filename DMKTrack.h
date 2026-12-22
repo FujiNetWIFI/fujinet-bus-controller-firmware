@@ -18,6 +18,7 @@ public:
   struct Geometry {
     uint8_t tracks = 0, sides = 0;
     uint16_t size = 0;   // of each track, its table included
+    bool writeProtected = false;
   };
 
   // Recognizes a DMK by its header and the first entry of track 0's table.
@@ -38,6 +39,7 @@ public:
     geometry.tracks = bytes[HDR_TRACKS];
     geometry.sides = (bytes[HDR_OPTIONS] & OPT_SINGLE_SIDED) ? 1 : 2;
     geometry.size = size;
+    geometry.writeProtected = bytes[HDR_PROTECT] == 0xFF;
     return true;
   }
 
@@ -129,6 +131,19 @@ public:
     field.length = ID_SIZE;
     field.crcError = !idCrcGood(found);
     return true;
+  }
+
+  // Writes a sector that sector() found whole: a data mark, the data and its CRC.
+  static void store(uint8_t *track, const Field &field, const uint8_t *data) {
+    uint16_t crc = crc16(CRC16_AFTER_SYNC, MARK_DATA);
+
+    track[field.offset - 1] = MARK_DATA;
+    for (unsigned idx = 0; idx < field.length; idx++) {
+      track[field.offset + idx] = data[idx];
+      crc = crc16(crc, data[idx]);
+    }
+    track[field.offset + field.length] = crc >> 8;
+    track[field.offset + field.length + 1] = crc;
   }
 
   // Read Track: everything from the index pulse on.
