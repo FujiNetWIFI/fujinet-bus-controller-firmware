@@ -20,8 +20,9 @@
 // double-sided tracks. Nor does it say when an image is changed, so the
 // answer is dropped once a drive has gone unused for GEOMETRY_MS.
 //
-// A DMK is read a whole track at a time and kept until another is needed;
-// its sectors are found by their IDs. Writes to it are refused.
+// A DMK is read a whole track at a time and kept until another is needed or
+// the cache is dropped; its sectors are found by their IDs. A write changes the kept track, then
+// sends back the image sectors it touched. Only 256-byte sectors are written.
 //
 // Raw reads are answered from a SectorCache where it holds the sector, and
 // the link reads ahead for it while no request is waiting. The cache is
@@ -72,10 +73,15 @@ public:
       if (_port.write)
         _cache.forget(_port.drive);
       {
-        // Only dmkRequest() may carry on a track load: Command Mode can ask
-        // for something else after Force Interrupt abandons one.
-        bool loading = _loading;
-        _loading = false;
+        // Only dmkRequest() may carry on a track load or write: Command Mode
+        // can ask for something else after Force Interrupt abandons one.
+        bool loading = _loading, storing = _storing;
+        _loading = _storing = false;
+        // A write left half sent leaves the kept track unlike the image.
+        if (storing && (_port.raw || !_port.write || _port.drive != _trackDrive)) {
+          storing = false;
+          _trackDrive = NO_DRIVE;
+        }
         uint8_t &known = _sides[_port.drive];
         uint32_t lsn;
 
@@ -120,7 +126,7 @@ public:
           else {
             _used[_port.drive] = nowMs;
             if (_dmk[_port.drive].size)
-              return dmkRequest(nowMs, out, loading);
+              return dmkRequest(nowMs, out, loading, storing);
 
             // An image of plain sectors: IDs 1 to 18, numbered by track and
             // side, and one made up for Read Address.
@@ -166,9 +172,11 @@ public:
         if (_ahead)
           _cache.fetched(false);
         else {
+          if (_storing)
+            _trackDrive = NO_DRIVE;
           _probe = Probe::NONE;
           _sizing = false;
-          _loading = false;
+          _loading = _storing = false;
           _port.state = SectorPort::FAILED;
         }
         _ahead = false;
@@ -200,10 +208,11 @@ public:
       else if (_sizing) {
       }
       else if (_loading) {
-        uint32_t at = _lsn * SectorPort::SECTOR_SIZE + _count - _loadStart;
+        uint32_t at = (_lsn - _loadStart / SectorPort::SECTOR_SIZE) * SectorPort::SECTOR_SIZE
+          + _count;
 
-        if (at < _dmk[_loadDrive].size)
-          _track[at] = byte;
+        if (at < sizeof(_blocks))
+          _blocks[at] = byte;
       }
       else if (_probe == Probe::NONE)
         _port.data[_count] = byte;
@@ -227,6 +236,8 @@ public:
         probed(byte == 0);
       else if (_loading)
         loaded(byte == 0);
+      else if (_storing)
+        stored(byte);
       else {
         if (byte == 0 && _port.raw && !_port.write)
           _cache.store(_port.drive, _lsn, _port.data);
@@ -283,15 +294,22 @@ private:
   // The track held in _track, by drive and by its place in the image.
   uint8_t _trackDrive = NO_DRIVE, _loadDrive = 0;
   uint16_t _trackIndex = 0, _loadIndex = 0;
-  bool _loading = false;       // the exchange under way fills _track
+  bool _loading = false;       // the exchange under way fills _blocks
   uint32_t _loadStart = 0;     // where the track starts in the image
-  uint8_t _track[DMKTrack::MAX_SIZE];
+  // The image sectors the track lies in, whole, so that a write can send
+  // them back with the neighboring tracks' bytes intact.
+  uint8_t _blocks[DMKTrack::MAX_SIZE + 2 * SectorPort::SECTOR_SIZE];
+  uint8_t *_track = _blocks;
+  bool _storing = false;       // the exchange under way writes _blocks back
+  uint8_t _storeSector = 0;
+  uint16_t _storeBlock = 0, _storeLast = 0;
 
-  // Reads the track a DMK request needs, a sector at a time, then answers.
-  size_t dmkRequest(uint32_t nowMs, uint8_t out[MAX_SEND], bool loading) {
+  // Reads the track a DMK request needs, a sector at a time, then answers
+  // or writes it.
+  size_t dmkRequest(uint32_t nowMs, uint8_t out[MAX_SEND], bool loading, bool storing) {
     const DMKTrack::Geometry &image = _dmk[_port.drive];
 
-    if (_port.write) {
+    if (_port.write && image.writeProtected) {
       _port.state = SectorPort::DENIED;
       return 0;
     }
@@ -302,9 +320,16 @@ private:
 
     uint16_t index = _port.track * image.sides + _port.side;
 
+    if (storing) {
+      if (_trackIndex == index && _storeSector == _port.sector)
+        return storeNext(nowMs, out);
+      _trackDrive = NO_DRIVE;
+    }
     _loading = loading && _loadDrive == _port.drive && _loadIndex == index;
     if (!_loading) {
       if (_trackDrive == _port.drive && _trackIndex == index) {
+        if (_port.write)
+          return writeDMK(nowMs, out);
         answerDMK();
         return 0;
       }
@@ -314,6 +339,7 @@ private:
       _loadIndex = index;
       _loadStart = DMKTrack::HEADER_SIZE + (uint32_t) index * image.size;
       _lsn = _loadStart / SectorPort::SECTOR_SIZE;
+      _track = _blocks + _loadStart % SectorPort::SECTOR_SIZE;
     }
     out[0] = OP_READEX;
     out[1] = _port.drive;
@@ -352,7 +378,71 @@ private:
     _loading = false;
     _trackDrive = _loadDrive;
     _trackIndex = _loadIndex;
-    answerDMK();
+    // A write is carried out by the next poll.
+    if (!_port.write)
+      answerDMK();
+  }
+
+  size_t writeDMK(uint32_t nowMs, uint8_t out[MAX_SEND]) {
+    uint16_t size = _dmk[_trackDrive].size;
+    DMKTrack::Field field;
+
+    if (!DMKTrack(_track, size).sector(_port.idTrack, _port.sector, _port.position, field)
+        || field.length != SectorPort::SECTOR_SIZE
+        || field.offset + field.length + 2 > size) {
+      _port.state = SectorPort::FAILED;
+      return 0;
+    }
+    DMKTrack::store(_track, field, _port.data);
+
+    // From the data mark to the end of the CRC.
+    unsigned first = _track - _blocks + field.offset - 1;
+    unsigned last = _track - _blocks + field.offset + field.length + 1;
+
+    _storeSector = _port.sector;
+    _storeBlock = first / SectorPort::SECTOR_SIZE;
+    _storeLast = last / SectorPort::SECTOR_SIZE;
+    return storeNext(nowMs, out);
+  }
+
+  size_t storeNext(uint32_t nowMs, uint8_t out[MAX_SEND]) {
+    const uint8_t *block = _blocks + _storeBlock * SectorPort::SECTOR_SIZE;
+
+    _lsn = _loadStart / SectorPort::SECTOR_SIZE + _storeBlock;
+    out[0] = OP_WRITE;
+    out[1] = _trackDrive;
+    out[2] = _lsn >> 16;
+    out[3] = _lsn >> 8;
+    out[4] = _lsn;
+    _sum = 0;
+    for (unsigned idx = 0; idx < SectorPort::SECTOR_SIZE; idx++) {
+      out[HEADER_SIZE + idx] = block[idx];
+      _sum += block[idx];
+    }
+    out[MAX_SEND - 2] = _sum >> 8;
+    out[MAX_SEND - 1] = _sum;
+    _storing = true;
+    _count = 0;
+    _started = nowMs;
+    _timeout = WRITE_TIMEOUT_MS;
+    _state = State::STATUS;
+    return MAX_SEND;
+  }
+
+  // The request stays pending until every sector is back.
+  void stored(uint8_t result) {
+    if (result != 0) {
+      _storing = false;
+      _trackDrive = NO_DRIVE;
+      _port.state = result == ERROR_WRITE_PROTECT ? SectorPort::DENIED : SectorPort::FAILED;
+      return;
+    }
+    if (_storeBlock < _storeLast) {
+      _storeBlock++;
+      return;
+    }
+    _storing = false;
+    _port.state = SectorPort::READY;
   }
 
   void answerDMK() {

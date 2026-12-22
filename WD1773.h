@@ -155,6 +155,7 @@ private:
   int _direction = 1;
   uint8_t _stepMs = 6;
   unsigned _index = 0, _length = 0;
+  uint16_t _writePosition = 0;
   const uint8_t *_reply = nullptr;
   uint8_t _replyStatus = 0;
   SectorPort::Kind _kind = SectorPort::SECTOR;

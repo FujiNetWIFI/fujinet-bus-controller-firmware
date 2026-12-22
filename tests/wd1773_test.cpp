@@ -20,6 +20,7 @@ struct Bench {
   unsigned requests = 0, writes = 0;
   uint8_t written[SectorPort::SECTOR_SIZE] {};
   uint8_t writtenTrack = 0xFF, writtenSector = 0xFF, readSide = 0xFF;
+  uint16_t writtenPosition = 0xFFFF;
   // What the image answers Read Address and Read Track with.
   uint8_t ident[6] { 9, 0, 7, 1, 0x12, 0x34 };
   uint8_t trackBytes[100];
@@ -79,6 +80,7 @@ struct Bench {
       writes++;
       writtenTrack = port.track;
       writtenSector = port.sector;
+      writtenPosition = port.position;
       for (unsigned idx = 0; idx < SectorPort::SECTOR_SIZE; idx++)
         written[idx] = port.data[idx];
       port.state = SectorPort::READY;
@@ -346,6 +348,7 @@ static void testWriteSector()
   CHECK(bench.status() == 0);
   CHECK(bench.writes == 1);
   CHECK(bench.writtenTrack == 20 && bench.writtenSector == 9);
+  CHECK(bench.writtenPosition < WD1773::REVOLUTION_US / WD1773::BYTE_US);
   unsigned good = 0;
   for (unsigned idx = 0; idx < 256; idx++)
     if (bench.written[idx] == (uint8_t) (0x40 + idx * 5))

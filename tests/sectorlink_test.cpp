@@ -1,5 +1,6 @@
 // g++ -std=c++20 -o sectorlink_test tests/sectorlink_test.cpp
 #include "../SectorLink.h"
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -99,7 +100,11 @@ struct Bench {
         sum += written[idx];
       }
       CHECK(out[261] == (sum >> 8) && out[262] == (sum & 0xFF));
-      link.receive(readOnly ? 0xF2 : lsn < sectors ? 0 : 0xF5, out);
+      bool stored = !readOnly && lsn < sectors;
+      if (stored && !image.empty())
+        std::copy(written, written + SectorPort::SECTOR_SIZE,
+                  image.begin() + lsn * SectorPort::SECTOR_SIZE);
+      link.receive(readOnly ? 0xF2 : stored ? 0 : 0xF5, out);
     }
   }
 
@@ -571,18 +576,20 @@ struct DMKImage {
 
   static uint8_t fill(unsigned idx) { return (uint8_t) (idx * 7 + 0x4E); }
 
+  // A gap that runs off the end of the track is cut short.
   void put(std::vector<uint8_t> &track, unsigned &at, uint8_t value, unsigned count = 1) {
-    while (count--)
-      track[at++] = value;
+    for (; count--; at++)
+      if (at < track.size())
+        track[at] = value;
   }
 
-  void addTrack(const std::vector<Sector> &sectors) {
+  void addTrack(const std::vector<Sector> &sectors, unsigned lead = 60) {
     std::vector<uint8_t> track(TRACK_SIZE);
     unsigned at = DMKTrack::TABLE_SIZE;
 
     for (unsigned idx = at; idx < TRACK_SIZE; idx++)
       track[idx] = fill(idx);
-    at += 60;
+    at += lead;
     for (unsigned num = 0; num < sectors.size(); num++) {
       const Sector &sec = sectors[num];
       put(track, at, 0, 12);
@@ -619,6 +626,14 @@ struct DMKImage {
 
   static uint32_t firstSector(unsigned index) {
     return (DMKTrack::HEADER_SIZE + index * TRACK_SIZE) / SectorPort::SECTOR_SIZE;
+  }
+
+  // Where a sector's data mark is in the image.
+  static unsigned markAt(const std::vector<uint8_t> &image, unsigned index, uint8_t sector) {
+    unsigned start = DMKTrack::HEADER_SIZE + index * TRACK_SIZE;
+    DMKTrack::Field field;
+    DMKTrack(&image[start], TRACK_SIZE).sector(index, sector, 0, field);
+    return start + field.offset - 1;
   }
 };
 
@@ -682,8 +697,9 @@ static void testDMK()
   CHECK(bench.port.reply[0] == 0 && bench.port.reply[2] == 10 && bench.port.reply[3] == 3);
   CHECK(bench.port.status == 0);
 
+  // No such sector to write.
   bench.request(0, 1, 0, 1, true);
-  CHECK(bench.finish() == SectorPort::DENIED);
+  CHECK(bench.finish() == SectorPort::FAILED);
   CHECK(bench.writes.empty());
 
   // A track with no sectors still has its bytes for Read Track.
@@ -771,6 +787,119 @@ static void testDMKSides()
   CHECK(bench.finish() == SectorPort::FAILED);
 }
 
+static std::vector<uint32_t> blocksOf(unsigned mark)
+{
+  std::vector<uint32_t> blocks;
+  for (uint32_t lsn = mark / 256; lsn <= (mark + 258) / 256; lsn++)
+    blocks.push_back(lsn);
+  return blocks;
+}
+
+static bool holdsXor(const SectorPort &port, uint8_t key)
+{
+  if (port.length != 256)
+    return false;
+  for (unsigned idx = 0; idx < 256; idx++)
+    if (port.reply[idx] != (uint8_t) (idx ^ key))
+      return false;
+  return true;
+}
+
+static void testDMKWrite()
+{
+  DMKImage dmk(3, 1);
+  dmk.addTrack({});
+  // No lead-in: the first sector shares an image sector with track 0.
+  dmk.addTrack({ { 1, 0, 1, 1, 0x11 }, { 1, 0, 2, 1, 0x22 }, { 1, 0, 3, 3, 0x33 } }, 0);
+  dmk.addTrack({ { 2, 0, 1, 1, 0x44 } });
+  Bench bench;
+  bench.serve(dmk.bytes);
+  const std::vector<uint8_t> before = bench.image;
+
+  for (unsigned idx = 0; idx < 256; idx++)
+    bench.port.data[idx] = (uint8_t) (idx ^ 0xA5);
+  bench.request(0, 1, 0, 1, true);
+  CHECK(bench.finish() == SectorPort::READY);
+  unsigned mark = DMKImage::markAt(before, 1, 1);
+  CHECK(mark / 256 == DMKImage::firstSector(1));
+  CHECK(bench.writes == blocksOf(mark));
+
+  // Only the data and its CRC have changed.
+  bool others = true;
+  for (unsigned idx = 0; idx < before.size(); idx++)
+    if (idx <= mark || idx > mark + 258)
+      others &= bench.image[idx] == before[idx];
+  CHECK(others);
+
+  // Read back from the image, CRC good.
+  bench.now += SectorLink::GEOMETRY_MS;
+  bench.reads.clear();
+  bench.request(0, 1, 0, 1);
+  CHECK(bench.finish() == SectorPort::READY && bench.port.status == 0);
+  CHECK(bench.reads.size() > 1 && holdsXor(bench.port, 0xA5));
+
+  // The track is held, so a second write reads nothing.
+  bench.reads.clear();
+  bench.writes.clear();
+  for (unsigned idx = 0; idx < 256; idx++)
+    bench.port.data[idx] = (uint8_t) (idx ^ 0x3C);
+  bench.request(0, 1, 0, 2, true);
+  CHECK(bench.finish() == SectorPort::READY);
+  CHECK(bench.reads.empty() && bench.writes == blocksOf(DMKImage::markAt(before, 1, 2)));
+
+  // Only 256-byte sectors are written.
+  bench.writes.clear();
+  bench.request(0, 1, 0, 3, true);
+  CHECK(bench.finish() == SectorPort::FAILED && bench.writes.empty());
+
+  // Refused by the host: the held track is dropped.
+  bench.readOnly = true;
+  bench.request(0, 1, 0, 2, true);
+  CHECK(bench.finish() == SectorPort::DENIED);
+  bench.readOnly = false;
+  bench.reads.clear();
+  bench.request(0, 1, 0, 2);
+  CHECK(bench.finish() == SectorPort::READY && holdsXor(bench.port, 0x3C));
+  CHECK(!bench.reads.empty() && bench.reads[0] == DMKImage::firstSector(1));
+
+  // Abandoned half sent: the held track is dropped.
+  bench.writes.clear();
+  bench.request(0, 1, 0, 1, true);
+  bench.answer(bench.link.poll(bench.now, bench.out));
+  CHECK(bench.port.state == SectorPort::REQUESTED && bench.writes.size() == 1);
+  CHECK(bench.raw(0, 5) == SectorPort::READY);
+  bench.reads.clear();
+  bench.request(0, 1, 0, 2);
+  CHECK(bench.finish() == SectorPort::READY && !bench.reads.empty());
+}
+
+static void testDMKWriteRefused()
+{
+  DMKImage locked(2, 1);
+  locked.addTrack({});
+  locked.addTrack({ { 1, 0, 1, 1, 0x55 } });
+  locked.bytes[0] = 0xFF;
+  Bench bench;
+  bench.serve(locked.bytes);
+  bench.request(0, 1, 0, 1, true);
+  CHECK(bench.finish() == SectorPort::DENIED && bench.writes.empty());
+
+  // A CRC in the image's last part sector, which the host does not take.
+  DMKImage tail(2, 1);
+  tail.addTrack({});
+  tail.addTrack({ { 1, 0, 1, 1, 0x66 } }, 5945);
+  Bench tailBench;
+  tailBench.serve(tail.bytes);
+  unsigned mark = DMKImage::markAt(tail.bytes, 1, 1);
+  CHECK((mark + 258) / 256 == tailBench.sectors);
+  tailBench.request(0, 1, 0, 1, true);
+  CHECK(tailBench.finish() == SectorPort::FAILED && tailBench.writes == blocksOf(mark));
+  tailBench.reads.clear();
+  tailBench.request(0, 1, 0, 1);
+  tailBench.finish();
+  CHECK(!tailBench.reads.empty());
+}
+
 int main()
 {
   testRead();
@@ -789,6 +918,8 @@ int main()
   testDMK();
   testDMKLoadAbandoned();
   testDMKSides();
+  testDMKWrite();
+  testDMKWriteRefused();
 
   if (failures) {
     printf("%d check(s) failed\n", failures);
